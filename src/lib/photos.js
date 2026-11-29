@@ -49,7 +49,7 @@ function photoOut(r, session) {
   return {
     id: r.id, event: r.event, side: r.side, source: r.source, credit: r.credit || null,
     w: r.w, h: r.h, t: r.sort_ts, status: r.status, faces: r.face_count,
-    highlight: !!r.highlight, hidden: !!r.hidden, mine: r.uploader_id === session.user.id,
+    highlight: !!r.highlight, hidden: !!r.hidden, mine: r.uploader_id === session.user.id || !!r.co_upload,
     reason: r.reason || null, group: r.group_id || null,
   };
 }
@@ -113,15 +113,16 @@ export async function list(request, env, session) {
   const where = ['?1 IS NOT NULL']; // ?1 is always the viewer's id; keeps numbered bindings consistent
   const args = [session.user.id];
   let from = 'photos p';
-  let select = 'p.*';
+  let select = `p.*, EXISTS (SELECT 1 FROM access u WHERE u.user_id = ?1 AND u.photo_id = p.id AND u.reason = 'upload') AS co_upload`;
 
-  if (scope === 'mine') where.push('p.uploader_id = ?1');
+  // "Mine" includes photos merged from a duplicate this person also uploaded
+  if (scope === 'mine') where.push(`(p.uploader_id = ?1 OR EXISTS (SELECT 1 FROM access u WHERE u.user_id = ?1 AND u.photo_id = p.id AND u.reason = 'upload'))`);
   else if (scope === 'highlights') where.push("p.highlight = 1 AND p.status = 'ready'");
   else if (scope === 'me' || scope.startsWith('group:')) {
     const groupId = scope === 'me' ? null : scope.slice(6);
     if (groupId && !ID_RE.test(groupId)) throw new HttpError(400, 'Bad scope');
     from = 'access a JOIN photos p ON p.id = a.photo_id';
-    select = 'p.*, a.reason, a.group_id';
+    select = `p.*, a.reason, a.group_id, EXISTS (SELECT 1 FROM access u WHERE u.user_id = ?1 AND u.photo_id = p.id AND u.reason = 'upload') AS co_upload`;
     where.push("a.user_id = ?1 AND a.reason != 'upload'");
     if (groupId) { where.push(`a.group_id = ?${args.length + 1}`); args.push(groupId); }
     else where.push(`a.group_id IN (SELECT id FROM face_groups WHERE user_id = ?1 AND kind = 'self')`);
@@ -162,7 +163,7 @@ export async function list(request, env, session) {
 export async function counts(request, env, session) {
   const scope = new URL(request.url).searchParams.get('scope') || 'all';
   let sql;
-  if (scope === 'mine') sql = "SELECT event, side, COUNT(*) AS n FROM photos p WHERE p.uploader_id = ?1 AND p.hidden = 0 GROUP BY event, side";
+  if (scope === 'mine') sql = `SELECT event, side, COUNT(*) AS n FROM photos p WHERE (p.uploader_id = ?1 OR EXISTS (SELECT 1 FROM access u WHERE u.user_id = ?1 AND u.photo_id = p.id AND u.reason = 'upload')) AND p.hidden = 0 GROUP BY event, side`;
   else if (scope === 'me') sql = `SELECT p.event, p.side, COUNT(*) AS n FROM access a JOIN photos p ON p.id = a.photo_id
             WHERE a.user_id = ?1 AND a.group_id IN (SELECT id FROM face_groups WHERE user_id = ?1 AND kind = 'self')
               AND p.hidden = 0 AND p.status = 'ready' GROUP BY p.event, p.side`;
@@ -175,7 +176,12 @@ export async function counts(request, env, session) {
 export async function remove(env, session, photoId) {
   const p = await env.DB.prepare('SELECT uploader_id FROM photos WHERE id = ?').bind(photoId).first();
   if (!p) throw new HttpError(404, 'Not found');
-  if (!session.isAdmin && p.uploader_id !== session.user.id) throw new HttpError(403, 'Not yours');
+  if (!session.isAdmin && p.uploader_id !== session.user.id) {
+    // Someone else's copy of the same picture was kept: take it off this person's uploads only
+    const r = await env.DB.prepare("DELETE FROM access WHERE user_id = ? AND photo_id = ? AND reason = 'upload'").bind(session.user.id, photoId).run();
+    if (!r.meta.changes) throw new HttpError(403, 'Not yours');
+    return json({ ok: true, unlinked: true });
+  }
   await deletePhoto(env, photoId);
   return json({ ok: true });
 }
@@ -321,9 +327,14 @@ export async function bulk(request, env, session) {
   const ph = ids.map(() => '?').join(',');
   if (action === 'delete') {
     const { results } = await env.DB.prepare(`SELECT id, uploader_id FROM photos WHERE id IN (${ph})`).bind(...ids).all();
-    const allowed = results.filter((r) => session.isAdmin || r.uploader_id === session.user.id);
-    if (allowed.length < results.length) throw new HttpError(403, 'Some of these photos are not yours to delete');
-    for (const r of allowed) await deletePhoto(env, r.id);
+    const own = results.filter((r) => session.isAdmin || r.uploader_id === session.user.id);
+    const others = results.filter((r) => !own.includes(r));
+    const links = others.length ? (await env.DB.prepare(`SELECT photo_id FROM access WHERE user_id = ? AND reason = 'upload' AND photo_id IN (${others.map(() => '?').join(',')})`)
+      .bind(session.user.id, ...others.map((r) => r.id)).all()).results.map((r) => r.photo_id) : [];
+    if (links.length < others.length) throw new HttpError(403, 'Some of these photos are not yours to delete');
+    for (const r of own) await deletePhoto(env, r.id);
+    for (const id of links) await env.DB.prepare("DELETE FROM access WHERE user_id = ? AND photo_id = ? AND reason = 'upload'").bind(session.user.id, id).run();
+    const allowed = [...own, ...links];
     if (session.isAdmin) await audit(env, session.user.id, 'bulk_delete', null, { n: allowed.length });
     return json({ ok: true, done: allowed.length });
   }

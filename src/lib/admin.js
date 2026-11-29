@@ -33,7 +33,8 @@ export async function handleAdmin(request, env, session, url, ctx) {
       env.DB.prepare('SELECT COUNT(*) AS n FROM flags WHERE resolved = 0').first(),
       peek(env, `sms:day:${day}`, 86400),
     ]);
-    return json({ users, photos, faces: faces.n, groups, openFlags: flags.n, smsToday: sms, settings: await getSettings(env, true) });
+    const dups = await env.DB.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'dedup'").first();
+    return json({ users, photos, faces: faces.n, groups, openFlags: flags.n, smsToday: sms, duplicatesRemoved: dups?.n || 0, settings: await getSettings(env, true) });
   }
 
   if (path === '/settings' && method === 'PUT') {

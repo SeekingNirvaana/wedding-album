@@ -87,8 +87,32 @@ async def process(request: Request):
         'full': _b64(full), 'view': _b64(view), 'thumb': _b64(thumb),
         'faces': faces,
         'scene': scene_quality(bgr),
+        'hash': fingerprint(view),
         'ms': int((time.time() - t0) * 1000),
     })
+
+
+def fingerprint(jpeg_bytes):
+    """Difference hashes of the 1280px rendition: 64-bit (fast lookup) and 256-bit (confirmation).
+    They survive resizing and recompression (WhatsApp, other phones) but differ for burst shots."""
+    arr = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+    def dhash(w, h):
+        small = cv2.resize(arr, (w + 1, h), interpolation=cv2.INTER_AREA).astype(np.int16)
+        bits = (small[:, 1:] > small[:, :-1]).flatten()
+        return ''.join('%x' % int(''.join('1' if b else '0' for b in bits[i:i + 4]), 2) for i in range(0, len(bits), 4))
+    return {'d64': dhash(8, 8), 'd256': dhash(16, 16), 'ar': round(arr.shape[1] / arr.shape[0], 4)}
+
+
+@app.post('/hash')
+async def hash_only(request: Request):
+    """Fingerprint of an existing 1280px rendition (for photos uploaded before duplicate checks existed)."""
+    raw = await request.body()
+    if not raw or len(raw) > MAX_INPUT:
+        raise HTTPException(413, 'bad size')
+    try:
+        return JSONResponse(fingerprint(raw))
+    except Exception:
+        raise HTTPException(415, 'not an image')
 
 
 def scene_quality(bgr):

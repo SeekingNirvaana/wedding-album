@@ -1,3 +1,4 @@
+import { storeAndDedupe } from './dedup.js';
 import { getRandom } from '@cloudflare/containers';
 import { HttpError, b64ToBytes, bytesToB64, now } from './util.js';
 import { getSettings, bumpTemplatesVersion } from './store.js';
@@ -133,6 +134,18 @@ export async function processPhoto(env, photoId, upgrade = false) {
     .bind(out.w, out.h, out.faces.length, Math.floor(out.full.length * 0.75), out.scene?.sharp ?? null, out.scene?.exposure ?? null, photoId));
   await env.DB.batch(stmts);
   await env.PHOTOS.delete(`orig/${photoId}.jpg`);
+  await storeAndDedupe(env, photoId, out.hash);
+}
+
+/** Fingerprint a photo uploaded before duplicate checks existed (from its 1280px rendition). */
+export async function hashExisting(env, photoId) {
+  const p = await env.DB.prepare("SELECT id FROM photos WHERE id = ? AND status = 'ready' AND d64 IS NULL").bind(photoId).first();
+  if (!p) return;
+  const obj = await env.PHOTOS.get(`view/${photoId}.jpg`);
+  if (!obj) return;
+  const res = await callFace(env, '/hash', { method: 'POST', body: await obj.arrayBuffer(), headers: { 'content-type': 'image/jpeg' } });
+  if (!res.ok) throw new Error('hash ' + res.status);
+  await storeAndDedupe(env, photoId, await res.json());
 }
 
 /** Compare one face group against existing faces, in pages, re-queueing itself until done. */

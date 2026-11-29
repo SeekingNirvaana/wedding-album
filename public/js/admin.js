@@ -84,6 +84,7 @@ async function Overview() {
       stat('Faces found', o.faces),
       stat('Family faces', o.groups.family, o.groups.family_pending ? `${o.groups.family_pending} waiting approval` : ''),
       stat('SMS today', o.smsToday, `budget ${s.sms_daily_budget}`),
+      stat('Duplicates removed', o.duplicatesRemoved, 'automatic'),
       stat('Open flags', o.openFlags)),
     form);
 }

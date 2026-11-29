@@ -93,7 +93,7 @@ check(len(mine) >= 1, f'their photos were found ({len(mine)})')
 
 # Scheduled cleanup keeps listed people who have not joined yet
 Adm.post('/api/admin/people', json={'people': [{'name': 'Later', 'phone': '9999900071'}]})
-httpx.get(B + '/__scheduled?cron=*/30+*+*+*+*')
+httpx.post(B + '/cdn-cgi/local/explorer/api/local/scheduled?worker=wedding-album-dev', json={'cron': '*/30 * * * *'}); time.sleep(3)
 check(any(u['name'] == 'Later' for u in Adm.get('/api/admin/users?q=Later').json()['users']), 'cleanup keeps listed people')
 
 # Unlisting someone who never joined removes them
