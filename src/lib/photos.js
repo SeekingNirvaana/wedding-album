@@ -50,7 +50,7 @@ function photoOut(r, session) {
     id: r.id, event: r.event, side: r.side, source: r.source, credit: r.credit || null,
     w: r.w, h: r.h, t: r.sort_ts, status: r.status, faces: r.face_count,
     highlight: !!r.highlight, hidden: !!r.hidden, mine: r.uploader_id === session.user.id || !!r.co_upload,
-    reason: r.reason || null, group: r.group_id || null,
+    reason: r.reason || null, group: r.group_id || null, lq: r.lqip || null,
   };
 }
 

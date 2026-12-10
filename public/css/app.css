@@ -252,6 +252,10 @@ html[lang=hi] .cam-prompt{font-family:var(--dev);font-size:1.2rem}
 @keyframes shimmer{to{background-position:-200% 0}}
 .tile img{width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .35s}
 .tile img.in{opacity:1}
+/* tiny blurred preview under each photo until the real one arrives */
+.tile .lq{position:absolute;inset:0;background-size:cover;background-position:center;filter:blur(6px);transform:scale(1.15)}
+.tile.has-lq{animation:none;background:#efe4cf}
+.tile img{position:relative}
 .tile.pending::after{content:"";position:absolute;inset:0;background:rgba(245,238,223,.45)}
 .badge-star{position:absolute;top:6px;right:6px;width:18px;height:18px;border-radius:50%;background:var(--marigold);box-shadow:0 0 0 2px rgba(255,255,255,.8)}
 .sentinel{height:40px}
@@ -309,8 +313,9 @@ html[lang=hi] .cam-prompt{font-family:var(--dev);font-size:1.2rem}
 @keyframes fade{from{opacity:0}}
 .v-top{display:flex;justify-content:space-between;align-items:center;padding:6px 10px;color:#cbbf9f;font-size:.85rem}
 .v-stage{flex:1;display:grid;place-items:center;overflow:hidden;touch-action:none}
-.v-img{max-width:100%;max-height:100%;object-fit:contain;opacity:0;transition:opacity .25s;will-change:transform}
+.v-img{max-width:100%;max-height:100%;object-fit:contain;opacity:0;transition:opacity .25s,filter .35s;will-change:transform}
 .v-img.in{opacity:1}
+.v-img.lq{filter:blur(14px)}
 .v-actions{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:12px 12px calc(14px + var(--safe))}
 
 /* toast & petals */
@@ -465,7 +470,7 @@ html[lang=hi] .cam-prompt{font-family:var(--dev);font-size:1.2rem}
 
 /* lite mode: same look, far less motion and compositing */
 .lite *,.lite *::before,.lite *::after{animation-duration:0s!important;animation-iteration-count:1!important;transition-duration:0s!important}
-.lite .gate-art{opacity:.45}.lite .rise,.lite .ltr{opacity:1!important;transform:none!important;filter:none!important}.lite .backdrop-none,.lite .top,.lite .bottom-nav,.lite .sheet-wrap.open{backdrop-filter:none}.lite .tile{background:#efe4cf}
+.lite .gate-art{opacity:.45}.lite .rise,.lite .ltr{opacity:1!important;transform:none!important;filter:none!important}.lite .backdrop-none,.lite .top,.lite .bottom-nav,.lite .sheet-wrap.open{backdrop-filter:none}.lite .tile{background:#efe4cf}.lite .tile .lq,.lite .v-img.lq{filter:none}
 @media (prefers-reduced-motion:reduce){*{animation-duration:.01s!important;transition-duration:.01s!important}}
 
 /* multi-select */

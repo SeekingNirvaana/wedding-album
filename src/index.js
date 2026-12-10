@@ -6,7 +6,7 @@ import { getSession, requireSession, startOtp, verifyOtp, firebaseSignIn, logout
 import { createChallenge, submitChallenge, listFamily, removeFamily } from './lib/enroll.js';
 import { upload, upgrade, list, counts, remove, listCandidates, answerCandidate, serveImage, engage, zipDownload, bulk } from './lib/photos.js';
 import { handleAdmin, handleMod, deleteUser, CATEGORIES } from './lib/admin.js';
-import { processPhoto, scanGroup, hashExisting } from './lib/faces.js';
+import { processPhoto, scanGroup, hashExisting, lqipExisting } from './lib/faces.js';
 
 /** Face service container. Internet access is off: it can only be reached through this Worker. */
 export class FaceService extends Container {
@@ -120,6 +120,9 @@ async function scheduled(env) {
   // Fingerprint older photos for duplicate removal, a batch at a time (stops by itself once all are done)
   const unhashed = await env.DB.prepare("SELECT id FROM photos WHERE status = 'ready' AND d64 IS NULL LIMIT 300").all();
   for (let i = 0; i < unhashed.results.length; i += 100) await env.JOBS.sendBatch(unhashed.results.slice(i, i + 100).map((p) => ({ body: { type: 'hash', photoId: p.id } })));
+  // Tiny blurred previews for photos processed before they existed, a batch at a time (stops by itself once all are done)
+  const noLqip = await env.DB.prepare("SELECT id FROM photos WHERE status = 'ready' AND lqip IS NULL LIMIT 300").all();
+  for (let i = 0; i < noLqip.results.length; i += 100) await env.JOBS.sendBatch(noLqip.results.slice(i, i + 100).map((p) => ({ body: { type: 'lqip', photoId: p.id } })));
   // Face previews from the admin "face from a photo" tool are only needed for a few minutes
   const tmp = await env.PHOTOS.list({ prefix: 'tmp/preview/', limit: 500 });
   const old = tmp.objects.filter((o) => t - new Date(o.uploaded).getTime() > 3600_000).map((o) => o.key);
@@ -162,6 +165,8 @@ export default {
           await processPhoto(env, job.photoId, job.upgrade === true);
         } else if (job.type === 'hash' && ID_RE.test(job.photoId || '')) {
           await hashExisting(env, job.photoId);
+        } else if (job.type === 'lqip' && ID_RE.test(job.photoId || '')) {
+          await lqipExisting(env, job.photoId);
         } else if (job.type === 'scan' && ID_RE.test(job.groupId || '')) {
           const next = await scanGroup(env, job.groupId, Number(job.cursor) || 0);
           if (next) await env.JOBS.send({ type: 'scan', groupId: job.groupId, cursor: next });

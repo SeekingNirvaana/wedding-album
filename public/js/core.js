@@ -23,7 +23,8 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
 }
 
 export const thumbUrl = (id) => `/img/thumb/${id}.jpg`;
-export const viewUrl = (id) => `/img/${net.tier() === 'fast' ? 'full' : 'view'}/${id}.jpg`;
+export const viewUrl = (id) => `/img/view/${id}.jpg`;
+export const fullUrl = (id) => `/img/full/${id}.jpg`;
 export const dlUrl = (id) => `/img/full/${id}.jpg?dl=1`;
 export const cropUrl = (faceId) => `/img/crop/${faceId}.jpg`;
 
@@ -83,6 +84,75 @@ export const net = (() => {
       } else upStreak = 0;
       if (current !== cur) listeners.forEach((f) => f(current));
     },
+    mbps: () => mbps,
+    on(f) { listeners.add(f); },
+  };
+})();
+
+// ---------------- download speed (adaptive photo loading) ----------------
+// Measured from the photos this phone actually downloads, so it reflects the real path to the site,
+// not just what the phone reports. Overlapping downloads are counted once, so parallel loads do not look slow.
+export const down = (() => {
+  const W = 10_000; // look at the last 10 s of downloads
+  let samples = [];
+  let mbps = null, current = null, upStreak = 0;
+  const listeners = new Set();
+  const tierOf = (m) => (m > 4 ? 'fast' : m > 1.2 ? 'good' : m > 0.35 ? 'slow' : 'poor');
+  function hint() {
+    const c = navigator.connection;
+    if (!c) return 'good';
+    if (c.saveData) return 'slow';
+    const et = c.effectiveType;
+    if (et === 'slow-2g' || et === '2g') return 'poor';
+    if (et === '3g') return 'slow';
+    if (typeof c.rtt === 'number' && c.rtt > 600) return 'slow';
+    if (typeof c.downlink === 'number' && c.downlink >= 5) return 'fast';
+    return 'good';
+  }
+  function measure() {
+    const now = performance.now();
+    samples = samples.filter((x) => now - x.end < W);
+    if (samples.length < 2) return;
+    let bytes = 0, busy = 0, until = 0;
+    for (const x of [...samples].sort((a, b) => a.start - b.start)) {
+      bytes += x.bytes;
+      const s = Math.max(x.start, until);
+      if (x.end > s) { busy += x.end - s; until = x.end; }
+    }
+    if (busy < 150 || bytes < 40_000) return;
+    const m = (bytes * 8) / (busy / 1000) / 1e6;
+    mbps = mbps == null ? m : mbps * 0.5 + m * 0.5;
+    const target = tierOf(mbps);
+    const cur = current || hint();
+    const order = ['poor', 'slow', 'good', 'fast'];
+    let next = cur;
+    // First real measurement wins; after that step down at once, step up only after a steady run
+    if (!current) next = target;
+    else if (order.indexOf(target) < order.indexOf(cur)) { next = target; upStreak = 0; }
+    else if (order.indexOf(target) > order.indexOf(cur)) { if (++upStreak >= 3) { next = order[order.indexOf(cur) + 1]; upStreak = 0; } }
+    else upStreak = 0;
+    if (navigator.connection?.saveData && order.indexOf(next) > 1) next = 'slow';
+    current = next;
+    if (next !== cur) listeners.forEach((f) => f(next));
+  }
+  try {
+    new PerformanceObserver((list) => {
+      let added = false;
+      for (const e of list.getEntries()) {
+        if (!e.name.includes('/img/') && !e.name.includes('/api/photos')) continue;
+        const bytes = e.encodedBodySize || e.transferSize || 0;
+        const start = e.requestStart || e.startTime;
+        // Very quick answers come from the phone's own cache and say nothing about the network
+        if (bytes < 8_000 || e.responseEnd - start < 40) continue;
+        samples.push({ start, end: e.responseEnd, bytes });
+        added = true;
+      }
+      if (added) measure();
+    }).observe({ type: 'resource', buffered: true });
+  } catch { /* older browsers: phone hints only */ }
+  navigator.connection?.addEventListener?.('change', () => { if (!current) listeners.forEach((f) => f(hint())); });
+  return {
+    tier: () => current || hint(),
     mbps: () => mbps,
     on(f) { listeners.add(f); },
   };
