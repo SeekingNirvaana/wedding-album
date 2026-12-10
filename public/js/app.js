@@ -19,9 +19,10 @@ async function boot() {
   try {
     state.config = await api('/api/config');
     uploader.setConfig(state.config);
-  } catch {
-    fill(app, h('div', { class: 'center pad' }, h('p', {}, t('offline'))));
-    return;
+  } catch (e) {
+    // Not offline-and-stuck: explain, and try again on its own
+    if (e.status) console.warn('config failed', e.status);
+    return cannotReach(boot, { auto: true });
   }
   await refreshMe({ asked: meAsk });
 }
@@ -276,13 +277,18 @@ function sessionNotKept() {
       h('button', { class: 'link-btn', onclick: () => location.reload() }, t('try_again')))));
 }
 
-function cannotReach(retry) {
+let reachTimer = null;
+function cannotReach(retry, { auto = true } = {}) {
+  clearTimeout(reachTimer);
+  let done = false;
+  const go = () => { if (done) return; done = true; clearTimeout(reachTimer); window.removeEventListener('online', go); retry(); };
   fill(app, h('main', { class: 'face-screen center pad' },
     h('div', { class: 'face-body' },
       h('h2', {}, t('reach_title')), h('p', {}, t('reach_body')),
-      h('button', { class: 'btn primary wide', onclick: retry }, t('try_again')))));
-  const again = () => { window.removeEventListener('online', again); retry(); };
-  window.addEventListener('online', again);
+      h('button', { class: 'btn primary wide', onclick: go }, t('try_again')))));
+  window.addEventListener('online', go);
+  // Also retry by itself every 10 s, since a slow network never fires 'online'
+  if (auto) reachTimer = setTimeout(go, 10_000);
 }
 
 function isInAppBrowser() { return /FBAN|FBAV|Instagram|Line\/|; wv\)/.test(navigator.userAgent); }

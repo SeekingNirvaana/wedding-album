@@ -8,11 +8,26 @@ const state = {};
 const fmtDate = (t) => (t ? new Date(t).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–');
 const fmtBytes = (b) => (b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : (b / 1e6).toFixed(0) + ' MB');
 
+function adminCannotReach() {
+  // A slow or failed connection is not a sign-out: stay on admin and try again
+  fill(root, h('div', { class: 'card center' }, h('h2', {}, 'Can’t reach the album'),
+    h('p', { class: 'muted' }, 'The connection is slow or dropped. Trying again in 10 seconds.'),
+    h('button', { class: 'btn primary wide', onclick: () => { clearTimeout(adminRetry); boot(); } }, 'Try again')));
+  clearTimeout(adminRetry);
+  adminRetry = setTimeout(boot, 10_000);
+}
+let adminRetry = null;
+
 async function boot() {
-  config = await api('/api/config');
+  const meAsk = api('/api/me');
+  meAsk.catch(() => {});
+  try { config = await api('/api/config'); } catch { return adminCannotReach(); }
   uploader.setConfig(config);
   let me;
-  try { me = await api('/api/me'); } catch { location.href = '/'; return; }
+  try { me = await meAsk; } catch (e) {
+    if (e.status === 401) { location.href = '/'; return; }
+    return adminCannotReach();
+  }
   if (me.user.role !== 'admin') {
     if (me.canModerate) return helperShell();
     fill(root, h('p', { class: 'pad center' }, 'Admins only.')); return;

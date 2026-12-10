@@ -8,7 +8,14 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
   const init = { method, credentials: 'same-origin', signal, headers: {} };
   if (body !== undefined) { init.body = JSON.stringify(body); init.headers['content-type'] = 'application/json'; }
   let res;
-  try { res = await fetch(path, init); } catch (e) { throw new ApiError(0, { error: 'offline' }); }
+  // Reads are retried on a dropped or failed connection (common on patchy networks), so one hiccup is not shown as offline
+  const tries = method === 'GET' && !signal ? 3 : 1;
+  for (let i = 0; i < tries; i++) {
+    try { res = await fetch(path, init); break; } catch (e) {
+      if (signal?.aborted || i === tries - 1) throw new ApiError(0, { error: 'offline' });
+      await new Promise((r) => setTimeout(r, 800 * 3 ** i));
+    }
+  }
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
   if (!res.ok) throw new ApiError(res.status, data);
