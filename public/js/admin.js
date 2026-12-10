@@ -4,6 +4,7 @@ import qrcode from '/vendor/qrcode.mjs';
 
 const root = document.getElementById('admin');
 let config = null;
+const state = {};
 const fmtDate = (t) => (t ? new Date(t).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–');
 const fmtBytes = (b) => (b > 1e9 ? (b / 1e9).toFixed(1) + ' GB' : (b / 1e6).toFixed(0) + ' MB');
 
@@ -43,6 +44,7 @@ function shell() {
 }
 
 function show(tab) {
+  document.querySelectorAll('.admin-tabs .chip').forEach((c, i) => c.classList.toggle('on', TABS[i] === tab));
   ({ Overview, People, Suggested, Photos, Family, Flags, Upload, Share, Log })[tab]();
 }
 
@@ -86,7 +88,23 @@ async function Overview() {
       stat('SMS today', o.smsToday, `budget ${s.sms_daily_budget}`),
       stat('Duplicates removed', o.duplicatesRemoved, 'automatic'),
       stat('Open flags', o.openFlags)),
+    health(o.health),
     form);
+}
+
+// Sign-in health: where people get stuck, in plain numbers
+function health(hl) {
+  if (!hl) return null;
+  const c = hl.codes || {};
+  const row = (label, n, note, warn) => h('div', { class: 'hrow' + (warn && n ? ' warn' : '') }, h('b', {}, String(n || 0)), h('span', {}, label, note ? h('small', {}, note) : null));
+  return h('div', { class: 'card health' },
+    h('h3', {}, 'Sign-in health'),
+    row('accounts signed up', hl.signed_up, `${hl.with_face || 0} with face set up, ${hl.no_face || 0} without`),
+    row('codes sent in the last 24 hours', c.sent, `${c.verified || 0} used to sign in, ${c.failed || 0} expired, ${c.unused || 0} never entered`),
+    row('signed in but their browser didn’t keep them signed in', hl.lost_session, 'usually Instagram/Facebook in-app browsers or private mode — they now see how to fix it', true),
+    row('signed in twice or more without finishing face setup', hl.repeat_no_face, 'People → “Stuck” lists them', true),
+    row('locked out of face setup for an hour', hl.face_locked, 'People → open them → Unlock face setup', true),
+    h('button', { class: 'btn small', onclick: () => { state.peopleFilter = 'stuck'; show('People'); } }, 'See who is stuck'));
 }
 
 async function Photos() {
@@ -297,11 +315,15 @@ function openPanel(...kids) {
 async function People() {
   const q = h('input', { class: 'field', placeholder: 'Search name or last 4 digits' });
   const list = h('div', { class: 'people-list' });
-  let filter = '', cat = '', subs = [];
+  let filter = state.peopleFilter || '', cat = '', subs = [];
+  state.peopleFilter = '';
+  const summary = h('p', { class: 'muted small people-sum' });
   async function load() {
     const p = new URLSearchParams({ q: q.value }); if (filter) p.set('filter', filter); if (cat) p.set('category', cat);
     const r = await api('/api/admin/users?' + p);
     subs = r.subcategories;
+    const n = r.users.length, joined = r.users.filter((u) => u.signed_in).length, face = r.users.filter((u) => u.enrolled).length;
+    summary.textContent = `${n} shown · ${joined} signed up · ${face} with face set up${n >= 1000 ? ' (first 1000)' : ''}`;
     // group: category → sub-group
     const groups = new Map();
     for (const u of r.users) {
@@ -313,14 +335,19 @@ async function People() {
       h('h4', {}, key, h('small', {}, ` ${us.length}`)),
       us.map(row))) : h('p', { class: 'muted pad' }, 'Nobody here yet.'));
   }
+  const avatar = (u) => u.face_crop
+    ? h('span', { class: 'pav face' + (u.closeness ? ' c' + u.closeness : '') }, h('img', { src: `/img/crop/${u.face_crop}.jpg`, alt: '', loading: 'lazy' }))
+    : h('span', { class: 'pav c' + (u.closeness || 0) }, (u.name || '?')[0]);
   const row = (u) => h('button', { class: 'prow', onclick: () => edit(u) },
-    h('span', { class: 'pav c' + (u.closeness || 0) }, (u.name || '?')[0]),
+    avatar(u),
     h('span', { class: 'pmain' }, h('b', {}, u.name), h('small', {}, [u.relation, u.side === 'bride' ? "Bride's side" : "Groom's side", '••' + u.phone_last4,
       u.login_count ? `${u.login_count} sign-in${u.login_count === 1 ? '' : 's'}${u.logins_today ? ` (${u.logins_today} today)` : ''}` : null].filter(Boolean).join(' · '))),
     h('span', { class: 'ptags' },
       u.closeness ? h('i', { class: 'tag c' + u.closeness }, CLOSE_LABEL[u.closeness]) : null,
       u.role === 'admin' ? h('i', { class: 'tag acc' }, 'Admin') : u.access !== 'guest' ? h('i', { class: 'tag acc' }, ACCESS_LABEL[u.access]) : null,
-      h('i', { class: 'tag ' + (u.signed_in ? 'ok' : 'wait') }, u.signed_in ? (u.enrolled ? 'Face ✓' : 'No face yet') : (u.enrolled ? 'Face ✓ · not joined' : 'Not joined'))));
+      h('i', { class: 'tag ' + (u.signed_in ? (u.enrolled ? 'ok' : 'wait') : 'wait') },
+        u.signed_in ? (u.enrolled ? (u.face_how === 'admin_photo' ? 'Face ✓ (photo)' : 'Face ✓') : 'No face yet') : (u.enrolled ? 'Face ✓ · not joined' : 'Not joined')),
+      u.role === 'guest' && u.login_count > 0 && !u.last_seen ? h('i', { class: 'tag warn' }, 'Browser blocked sign-in') : null));
 
   function edit(u) {
     const form = personForm(u, subs);
@@ -398,9 +425,9 @@ async function People() {
         'contacts' in navigator && 'select' in navigator.contacts ? h('button', { class: 'btn', onclick: fromContacts }, 'Pick from contacts') : null,
         h('button', { class: 'btn', onclick: () => bulk() }, 'Paste a list'))),
     h('div', { class: 'card' }, q, catSel,
-      h('div', { class: 'side-toggle wrap' }, seg('Everyone', ''), seg('My list', 'listed'), seg('Everything', 'inner'), seg('Their side', 'family'), seg('Helpers', 'helper'),
+      h('div', { class: 'side-toggle wrap' }, seg('Everyone', ''), seg('Signed up', 'signed_up'), seg('Face set up', 'face'), seg('Stuck', 'stuck'), seg('My list', 'listed'), seg('Everything', 'inner'), seg('Their side', 'family'), seg('Helpers', 'helper'),
         seg('Not joined', 'not_signed_in'), seg('Frequent sign-ins', 'frequent'), seg('No face', 'no_face'), seg('Banned', 'banned'))),
-    list);
+    summary, list);
   load();
 }
 

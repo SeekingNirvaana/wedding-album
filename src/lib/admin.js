@@ -34,7 +34,19 @@ export async function handleAdmin(request, env, session, url, ctx) {
       peek(env, `sms:day:${day}`, 86400),
     ]);
     const dups = await env.DB.prepare("SELECT COUNT(*) AS n FROM audit WHERE action = 'dedup'").first();
-    return json({ users, photos, faces: faces.n, groups, openFlags: flags.n, smsToday: sms, duplicatesRemoved: dups?.n || 0, settings: await getSettings(env, true) });
+    // Sign-in health: totals only
+    const since = now() - 86400_000;
+    const [acc, otp] = await Promise.all([
+      env.DB.prepare(`SELECT COUNT(*) AS accounts, SUM(consent_at IS NOT NULL) AS signed_up, SUM(enrolled) AS with_face,
+                        SUM(consent_at IS NOT NULL AND enrolled = 0) AS no_face,
+                        SUM(role = 'guest' AND login_count > 0 AND last_seen IS NULL) AS lost_session,
+                        SUM(role = 'guest' AND enrolled = 0 AND login_count >= 2) AS repeat_no_face,
+                        SUM(enroll_locked_until > ?) AS face_locked
+                      FROM users`).bind(now()).first(),
+      env.DB.prepare(`SELECT COUNT(*) AS sent, SUM(status = 'verified') AS verified, SUM(status = 'failed') AS failed,
+                        SUM(status = 'sent' AND created_at < ?) AS unused FROM otp_requests WHERE created_at > ?`).bind(now() - 10 * 60_000, since).first(),
+    ]);
+    return json({ users, photos, faces: faces.n, groups, openFlags: flags.n, smsToday: sms, duplicatesRemoved: dups?.n || 0, health: { ...acc, codes: otp }, settings: await getSettings(env, true) });
   }
 
   if (path === '/settings' && method === 'PUT') {
@@ -61,6 +73,10 @@ export async function handleAdmin(request, env, session, url, ctx) {
     if (filter === 'banned') where.push("u.status = 'banned'");
     if (filter === 'admins') where.push("u.role = 'admin'");
     if (filter === 'listed') where.push('u.listed = 1');
+    if (filter === 'face') where.push('u.enrolled = 1');
+    if (filter === 'signed_up') where.push('u.consent_at IS NOT NULL');
+    // Signed in but the browser never came back with the session, or kept signing in without finishing face setup
+    if (filter === 'stuck') where.push("u.role = 'guest' AND u.login_count > 0 AND (u.last_seen IS NULL OR (u.enrolled = 0 AND u.login_count >= 2))");
     const dayWin = Math.floor(now() / 86400_000) * 86400_000;
     if (filter === 'frequent') { where.push(`(u.login_count >= 8 OR EXISTS (SELECT 1 FROM rate r WHERE r.k = 'login:day:' || u.phone_hmac AND r.win = ${dayWin} AND r.n >= 3))`); }
     if (filter === 'not_signed_in') where.push('u.consent_at IS NULL');
@@ -71,7 +87,10 @@ export async function handleAdmin(request, env, session, url, ctx) {
     const { results } = await env.DB.prepare(
       `SELECT u.id, u.name, u.side, u.role, u.status, u.enrolled, u.liveness_mode, u.phone_last4, u.created_at, u.last_seen,
               u.access, u.listed, u.category, u.subcategory, u.relation, u.closeness, u.consent_at IS NOT NULL AS signed_in,
-              u.login_count, u.last_login_at,
+              u.login_count, u.last_login_at, u.last_seen,
+              (SELECT a.face_id FROM access a JOIN face_groups g ON g.id = a.group_id AND g.kind = 'self' AND g.status = 'active'
+                 WHERE a.user_id = u.id AND a.face_id IS NOT NULL ORDER BY a.score DESC LIMIT 1) AS face_crop,
+              (SELECT g.liveness_mode FROM face_groups g WHERE g.user_id = u.id AND g.kind = 'self' AND g.status = 'active' LIMIT 1) AS face_how,
               COALESCE((SELECT r.n FROM rate r WHERE r.k = 'login:day:' || u.phone_hmac AND r.win = ${Math.floor(now() / 86400_000) * 86400_000}), 0) AS logins_today,
               (SELECT COUNT(*) FROM photos p WHERE p.uploader_id = u.id) AS uploads,
               (SELECT COUNT(*) FROM access a WHERE a.user_id = u.id AND a.reason != 'upload') AS matched,

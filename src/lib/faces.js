@@ -84,9 +84,11 @@ export function decideFace(settings, groups, emb, quality) {
 export function outcomeStatements(env, outcomes, faceId, photoId) {
   const t = now();
   return outcomes.map((o) => o.kind === 'access'
-    ? env.DB.prepare(`INSERT INTO access (user_id, photo_id, reason, group_id, score, created_at) VALUES (?, ?, 'match', ?, ?, ?)
-                      ON CONFLICT(user_id, photo_id, group_id) DO UPDATE SET score = MAX(score, excluded.score)`)
-      .bind(o.group.userId, photoId, o.group.id, o.score, t)
+    ? env.DB.prepare(`INSERT INTO access (user_id, photo_id, reason, group_id, score, created_at, face_id) VALUES (?, ?, 'match', ?, ?, ?, ?)
+                      ON CONFLICT(user_id, photo_id, group_id) DO UPDATE SET
+                        face_id = CASE WHEN excluded.score > COALESCE(score, 0) THEN excluded.face_id ELSE face_id END,
+                        score = MAX(score, excluded.score)`)
+      .bind(o.group.userId, photoId, o.group.id, o.score, t, faceId)
     : env.DB.prepare(`INSERT OR IGNORE INTO candidates (user_id, face_id, photo_id, group_id, score, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
       .bind(o.group.userId, faceId, photoId, o.group.id, o.score, t));
 }

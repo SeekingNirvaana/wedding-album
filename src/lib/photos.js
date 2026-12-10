@@ -218,8 +218,8 @@ export async function answerCandidate(request, env, session, faceId) {
   const yes = body.answer === 'yes';
   const stmts = [env.DB.prepare('UPDATE candidates SET status = ? WHERE user_id = ? AND face_id = ?').bind(yes ? 'yes' : 'no', session.user.id, faceId)];
   if (yes) {
-    stmts.push(env.DB.prepare(`INSERT INTO access (user_id, photo_id, reason, group_id, score, created_at) VALUES (?, ?, 'confirmed', ?, ?, ?)
-                               ON CONFLICT(user_id, photo_id, group_id) DO NOTHING`).bind(session.user.id, c.photo_id, c.group_id, c.score, now()));
+    stmts.push(env.DB.prepare(`INSERT INTO access (user_id, photo_id, reason, group_id, score, created_at, face_id) VALUES (?, ?, 'confirmed', ?, ?, ?, ?)
+                               ON CONFLICT(user_id, photo_id, group_id) DO NOTHING`).bind(session.user.id, c.photo_id, c.group_id, c.score, now(), faceId));
   }
   await env.DB.batch(stmts);
   // A confirmed, good-quality face teaches the template the wedding-day look (capped, and only close calls)

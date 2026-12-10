@@ -46,8 +46,8 @@ async function merge(env, from, into) {
   const t = now();
   await env.DB.batch([
     // Everyone who could see the copy (its uploader, people recognised in it) can see the kept one
-    env.DB.prepare(`INSERT OR IGNORE INTO access (user_id, photo_id, reason, group_id, score, created_at)
-                    SELECT user_id, ?, reason, group_id, score, ? FROM access WHERE photo_id = ?`).bind(into.id, t, from.id),
+    env.DB.prepare(`INSERT OR IGNORE INTO access (user_id, photo_id, reason, group_id, score, created_at, face_id)
+                    SELECT user_id, ?, reason, group_id, score, ?, NULL FROM access WHERE photo_id = ?`).bind(into.id, t, from.id),
     env.DB.prepare(`INSERT OR IGNORE INTO engage (photo_id, user_id, kind, at) SELECT ?, user_id, kind, at FROM engage WHERE photo_id = ?`).bind(into.id, from.id),
     // Keep the couple's decisions: starred stays starred, hidden stays hidden
     env.DB.prepare('UPDATE photos SET highlight = MAX(highlight, ?), hidden = MAX(hidden, ?) WHERE id = ?').bind(from.highlight, from.hidden, into.id),

@@ -23,12 +23,13 @@ async function boot() {
   await refreshMe();
 }
 
-async function refreshMe() {
+async function refreshMe({ justSignedIn = false } = {}) {
   try {
     state.me = await api('/api/me');
   } catch (e) {
-    if (e.status === 401) return renderGate();
-    throw e;
+    // Signed in a moment ago but the browser did not keep the session: say so, never drop back to the gate silently
+    if (e.status === 401) return justSignedIn ? sessionNotKept() : renderGate();
+    return cannotReach(() => refreshMe({ justSignedIn }));
   }
   if (!state.me.user.enrolled) return renderFaceSetup();
   renderShell();
@@ -140,15 +141,17 @@ function otpStep(s, res, phoneVal, nameVal, side) {
     if (left <= 0) clearInterval(tick);
   }, 1000);
   resend.textContent = `${t('resend_in')} ${left}s`;
+  const noSms = h('p', { class: 'muted small', hidden: true }, t('no_sms_help'));
+  const helpTimer = setTimeout(() => { noSms.hidden = false; }, 40_000);
   resend.onclick = () => { clearInterval(tick); s.close(); openSignIn(); };
   const btn = h('button', { class: 'btn primary wide', type: 'submit' }, t('verify'));
   const form = h('form', { class: 'signin', onsubmit: async (e) => {
     e.preventDefault(); err.textContent = ''; btn.disabled = true;
     try {
       await api('/api/auth/verify', { method: 'POST', body: { requestId: res.requestId, code: code.value, name: nameVal, side, consent: true } });
-      clearInterval(tick); haptic([10, 40, 10]); sound.play('bell');
+      clearInterval(tick); clearTimeout(helpTimer); haptic([10, 40, 10]); sound.play('bell');
       const r = btn.getBoundingClientRect(); burst({ x: r.left + r.width / 2, y: r.top, n: 20 });
-      setTimeout(async () => { s.close(); await refreshMe(); }, 650);
+      setTimeout(async () => { s.close(); await refreshMe({ justSignedIn: true }); }, 650);
     } catch (e2) {
       err.textContent = e2.message; btn.disabled = false;
       if (e2.data?.code === 'expired') { resend.disabled = false; resend.textContent = t('resend'); }
@@ -156,7 +159,7 @@ function otpStep(s, res, phoneVal, nameVal, side) {
   } },
     h('h2', {}, t('verify')),
     h('p', { class: 'muted' }, `${t('enter_code')} +91 ${phoneVal.replace(/\D/g, '').slice(-10)}`),
-    h('div', { class: 'otp-wrap' }, code, h('div', { class: 'otp-boxes', 'aria-hidden': 'true' }, ...Array.from({ length: 6 }, () => h('i')))), err, btn,
+    h('div', { class: 'otp-wrap' }, code, h('div', { class: 'otp-boxes', 'aria-hidden': 'true' }, ...Array.from({ length: 6 }, () => h('i')))), err, btn, noSms,
     h('div', { class: 'row-between' }, resend, h('button', { type: 'button', class: 'link-btn', onclick: () => { clearInterval(tick); s.close(); openSignIn(); } }, t('change_number'))));
   fill(s.panel, h('div', { class: 'grab' }), form);
   const boxes = form.querySelectorAll('.otp-boxes i');
@@ -193,7 +196,7 @@ async function firebaseFlow(s, phoneVal, nameVal, side) {
       const idToken = await cred.user.getIdToken();
       await api('/api/auth/firebase', { method: 'POST', body: { idToken, name: nameVal, side, consent: true } });
       await auth.signOut(a);
-      s.close(); await refreshMe();
+      s.close(); await refreshMe({ justSignedIn: true });
     } catch (e2) { err.textContent = e2.message || 'Wrong code'; }
   };
 }
@@ -252,6 +255,29 @@ function renderFaceSetup(purpose = 'self', label = null, onDone = null) {
         h('button', { class: 'btn primary wide', onclick: () => run(mode) }, t('try_again')));
     }
   }
+}
+
+// The browser refused the sign-in cookie (in-app browsers, private mode, or cookies switched off)
+function sessionNotKept() {
+  const android = /Android/.test(navigator.userAgent);
+  fill(app, h('main', { class: 'face-screen center pad' },
+    garland(),
+    h('div', { class: 'face-body' },
+      h('h2', {}, t('kept_title')),
+      h('p', {}, isInAppBrowser() ? t('kept_inapp') : t('kept_other')),
+      android ? h('a', { class: 'btn primary wide', href: openInBrowserUrl() }, t('open_chrome')) : null,
+      h('button', { class: android ? 'btn wide' : 'btn primary wide', onclick: () => navigator.clipboard?.writeText(location.origin + '/').then(() => toast(t('copied'))) }, t('copy_link')),
+      h('p', { class: 'muted small' }, android ? t('kept_android_tip') : t('kept_ios_tip')),
+      h('button', { class: 'link-btn', onclick: () => location.reload() }, t('try_again')))));
+}
+
+function cannotReach(retry) {
+  fill(app, h('main', { class: 'face-screen center pad' },
+    h('div', { class: 'face-body' },
+      h('h2', {}, t('reach_title')), h('p', {}, t('reach_body')),
+      h('button', { class: 'btn primary wide', onclick: retry }, t('try_again')))));
+  const again = () => { window.removeEventListener('online', again); retry(); };
+  window.addEventListener('online', again);
 }
 
 function isInAppBrowser() { return /FBAN|FBAV|Instagram|Line\/|; wv\)/.test(navigator.userAgent); }
