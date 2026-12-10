@@ -109,10 +109,11 @@ export function toast(msg, ms = 3200) {
 export function sheet(content, { onClose } = {}) {
   const wrap = h('div', { class: 'sheet-wrap' });
   const panel = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true' }, h('div', { class: 'grab' }), content);
-  const close = () => { wrap.classList.remove('open'); setTimeout(() => wrap.remove(), 300); onClose?.(); };
+  const close = () => { wrap.classList.remove('open'); setTimeout(() => { wrap.remove(); if (!document.querySelector('.sheet-wrap')) document.body.classList.remove('sheet-open'); }, 300); onClose?.(); };
   wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
   wrap.append(panel);
   document.body.append(wrap);
+  document.body.classList.add('sheet-open');
   sound.play('whoosh');
   requestAnimationFrame(() => wrap.classList.add('open'));
   return { close, panel };
@@ -158,3 +159,4 @@ export const sound = {
 export function haptic(pattern = 12) { try { navigator.vibrate?.(pattern); } catch { /* */ } }
 
 export function fmtCount(n) { return n > 999 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(n); }
+

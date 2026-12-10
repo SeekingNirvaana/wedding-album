@@ -128,3 +128,30 @@ export function petalRing(total = 24, { cx = 50, cy = 47, rx = 37, ry = 38 } = {
   };
   return ring;
 }
+
+// The background's slow zoom (34 s each way) and the mandala's turn (160 s a circle) move less than a pixel per frame.
+// Moving them about 8 times a second looks the same, but the browser then redraws the whole screen 8 times a second
+// instead of 60, which is what kept big screens and PCs without strong graphics from feeling smooth.
+export function slowDrift(root) {
+  const art = root.querySelector('.gate-art'), mand = root.querySelector('.gate-mandala');
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const artDelay = root.classList.contains('seen') ? 0 : 3200;
+  const t0 = performance.now();
+  let artFree = artDelay === 0;
+  art?.addEventListener('animationend', () => { artFree = true; art.style.animation = 'none'; }, { once: true });
+  let paused = 0, pausedAt = 0;
+  const id = setInterval(() => {
+    if (!root.isConnected) { clearInterval(id); return; }
+    const hold = document.hidden || document.body.classList.contains('sheet-open');
+    const now = performance.now();
+    if (hold) { if (!pausedAt) pausedAt = now; return; }
+    if (pausedAt) { paused += now - pausedAt; pausedAt = 0; }
+    const t = (now - t0 - paused) / 1000;
+    if (art && artFree) {
+      const k = Math.max(0, t - artDelay / 1000);
+      const p = (1 - Math.cos((k / 34) * Math.PI)) / 2; // ease-in-out, back and forth
+      art.style.transform = `scale(${(1 + 0.1 * p).toFixed(4)}) translateY(${(-2 * p).toFixed(3)}%)`;
+    }
+    if (mand) mand.style.transform = `rotate(${((t / 160) * 360 % 360).toFixed(2)}deg)`;
+  }, 125);
+}

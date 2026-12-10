@@ -1,5 +1,5 @@
 import { api, ApiError, h, toast, sheet, petals, sound, device, net, cropUrl, fmtCount, haptic } from './core.js';
-import { toran, mandala, templeDoors, floatingDiyas, embers, letters, burst, ripple, petalRing } from './fx.js';
+import { toran, mandala, templeDoors, floatingDiyas, embers, letters, burst, ripple, petalRing, slowDrift } from './fx.js';
 import { fill } from './core.js';
 import { t, getLang, setLang } from './i18n.js';
 import { createGallery } from './gallery.js';
@@ -13,6 +13,9 @@ setLang(getLang());
 
 // ---------------- boot ----------------
 async function boot() {
+  // Both questions go out together, so the first screen waits for one round trip instead of two
+  const meAsk = api('/api/me');
+  meAsk.catch(() => {});
   try {
     state.config = await api('/api/config');
     uploader.setConfig(state.config);
@@ -20,12 +23,12 @@ async function boot() {
     fill(app, h('div', { class: 'center pad' }, h('p', {}, t('offline'))));
     return;
   }
-  await refreshMe();
+  await refreshMe({ asked: meAsk });
 }
 
-async function refreshMe({ justSignedIn = false } = {}) {
+async function refreshMe({ justSignedIn = false, asked = null } = {}) {
   try {
-    state.me = await api('/api/me');
+    state.me = await (asked || api('/api/me'));
   } catch (e) {
     // Signed in a moment ago but the browser did not keep the session: say so, never drop back to the gate silently
     if (e.status === 401) return justSignedIn ? sessionNotKept() : renderGate();
@@ -66,7 +69,9 @@ function renderGate() {
     ),
     doors,
   ));
-  sound.preload();
+  slowDrift(app.querySelector('.gate'));
+  // sounds download after the first tap, so the first page loads lighter
+  window.addEventListener('pointerdown', () => sound.preload(), { once: true });
 }
 
 let turnstileLoaded = null;
