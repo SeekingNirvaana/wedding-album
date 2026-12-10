@@ -193,11 +193,56 @@ function Upload() {
   const sd = h('select', { class: 'field' }, ['joint', 'groom', 'bride'].map((s) => h('option', { value: s }, `${config.sides[s].label} · ${config.sides[s].place}`)));
   const credit = h('input', { class: 'field', placeholder: 'Photographer name (credit)', value: 'Photographer' });
   const pick = h('input', { type: 'file', accept: 'image/jpeg,image/*', multiple: true });
-  const status = h('p', { class: 'muted' });
-  uploader.onChange((items) => {
-    const q = items.filter((i) => i.status !== 'done').length;
-    status.textContent = q ? `${q} waiting or sending… keep this page open.` : 'All sent. Faces are scanned on the server.';
-  });
+  const status = h('div');
+  // Progress: photos sent, a bar that moves with each photo's bytes, current speed and time left
+  let shown = false, start = null, bytesDone = 0; const seen = new Map(); const samples = [];
+  const render = (items, live, sum) => {
+    if (!status.isConnected) { if (shown) off(); return; }
+    const active = items.filter((i) => i.status !== 'done');
+    if (!active.length) {
+      start = null; samples.length = 0; bytesDone = 0; seen.clear();
+      fill(status, sum.done ? h('p', { class: 'muted' }, 'All sent. Faces are scanned on the server over the next few minutes.') : null);
+      return;
+    }
+    // bytes moved so far (finished photos keep their full size)
+    for (const [id, l] of live) seen.set(id, l);
+    for (const [id, l] of seen) if (!live.has(id)) { bytesDone += l.size || 0; seen.delete(id); }
+    const inFlight = [...live.values()].reduce((a, l) => a + (l.size || 0) * (l.progress || 0), 0);
+    const nowT = Date.now();
+    if (start === null) start = { sent: sum.batchSent, at: nowT };
+    samples.push([nowT, bytesDone + inFlight]); while (samples.length > 2 && nowT - samples[0][0] > 20_000) samples.shift();
+    const [t0, b0] = samples[0]; const bps = nowT - t0 > 2000 ? ((bytesDone + inFlight) - b0) / ((nowT - t0) / 1000) : 0;
+    const total = Math.max(sum.batchTotal, sum.batchSent + sum.pending);
+    const sent = sum.batchSent;
+    const partial = [...live.values()].reduce((a, l) => a + (l.progress || 0), 0);
+    const pct = total ? Math.min(100, ((sent + partial) / total) * 100) : 0;
+    const perMin = sent - start.sent > 0 ? (sent - start.sent) / ((nowT - start.at) / 60000) : 0;
+    const sizes = [...live.values()].map((l) => l.size || 0).filter(Boolean);
+    const avg = sizes.length ? sizes.reduce((a, b) => a + b, 0) / sizes.length : 0;
+    const left = perMin > 0 ? Math.ceil(sum.pending / perMin) : bps > 0 && avg ? Math.ceil(((sum.pending - partial) * avg) / bps / 60) : null;
+    const st = uploader.status();
+    const reason = st.reason === 'offline' ? 'Paused: no connection. It carries on by itself.' : st.reason === 'signed_out' ? 'Paused: signed out. Sign in again to continue.' : null;
+    const speed = bps > 0 ? (bps > 1e6 ? (bps / 1e6).toFixed(1) + ' MB/s' : Math.round(bps / 1e3) + ' KB/s') : null;
+    fill(status, h('div', { class: 'queue-card' + (reason ? ' paused' : '') },
+      h('div', { class: 'q-head' }, h('p', { class: 'eyebrow' }, 'Sending'), h('b', {}, `${sent} / ${total} sent`)),
+      h('div', { class: 'q-bar', role: 'progressbar', 'aria-valuenow': String(Math.round(pct)), 'aria-valuemin': '0', 'aria-valuemax': '100' },
+        h('i', { style: { width: `${pct}%` } })),
+      h('p', { class: 'q-line' }, reason || [
+        `${Math.round(pct)}%`,
+        sum.uploading ? `sending ${sum.uploading} now` : 'starting…',
+        speed,
+        left !== null ? (left > 90 ? `about ${Math.round(left / 6) / 10} h left` : `about ${left} min left`) : 'working out time left…',
+      ].filter(Boolean).join(' · ')),
+      sum.failed || sum.error ? h('p', { class: 'q-line warn' },
+        [sum.failed ? `${sum.failed} will retry by themselves` : null, sum.error ? `${sum.error} could not be sent` : null].filter(Boolean).join(' · ')) : null,
+      h('p', { class: 'q-line' }, 'Keep this tab open. If you close it, sending carries on next time you open admin or the album.'),
+      sum.failed || sum.error ? h('div', { class: 'q-btns' },
+        h('button', { class: 'btn small', onclick: () => { uploader.retryNow(); toast('Retrying'); } }, 'Retry now'),
+        sum.error ? h('button', { class: 'btn small', onclick: () => { if (confirm('Remove the photos that could not be sent from the list?')) uploader.clearErrors(); } }, 'Clear failed') : null) : null));
+  };
+  const off = uploader.onChange(render);
+  uploader.items().then((items) => render(items, new Map(), uploader.summary()));
+  uploader.kick();
   pick.addEventListener('change', async () => {
     await uploader.add([...pick.files], { event: ev.value, side: sd.value, mySide: 'joint', source: 'photographer', credit: credit.value });
     pick.value = '';
@@ -205,6 +250,7 @@ function Upload() {
   fill(body, h('div', { class: 'card' }, h('h3', {}, "Photographer's photos"),
     h('p', { class: 'muted small' }, 'Pick many files at once (works from a phone too). Each is resized for the album and scanned for faces on the server, so guests find themselves automatically.'),
     h('label', {}, 'Event', ev), h('label', {}, 'Side', sd), h('label', {}, 'Credit', credit), pick, status));
+  shown = true;
 }
 
 function Share() {

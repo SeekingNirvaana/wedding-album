@@ -201,7 +201,7 @@ async function processItem(it) {
   if (prep.takenAt) params.set('takenAt', String(prep.takenAt));
   if (it.meta.source) { params.set('source', it.meta.source); if (it.meta.credit) params.set('credit', it.meta.credit); }
   const t0 = performance.now();
-  const res = await xhrUpload('/api/photos?' + params, prep.blob, 'POST', (p) => { live.set(it.id, { progress: p }); emit(); });
+  const res = await xhrUpload('/api/photos?' + params, prep.blob, 'POST', (p) => { live.set(it.id, { progress: p, size: prep.blob.size }); emit(); });
   net.record(prep.blob.size, performance.now() - t0);
   const lowTier = tierName === 'slow' || tierName === 'poor';
   const keep = lowTier && prefs.betterLater && it.stored && !(await storageLow());
