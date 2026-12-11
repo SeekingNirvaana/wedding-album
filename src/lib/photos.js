@@ -3,6 +3,7 @@ import { getSettings, hit } from './store.js';
 import { eventById } from '../config.js';
 import { decodeEmb, addTemplates } from './faces.js';
 import { zipStream } from './zip.js';
+import { refreshAutoLinks, KNOWN_SQL } from './people.js';
 import { audit } from './store.js';
 
 const MAX_UPLOAD = 12 * 1024 * 1024;
@@ -144,6 +145,26 @@ export async function list(request, env, session) {
     const st = url.searchParams.get('status');
     if (['processing', 'ready', 'failed'].includes(st)) { where.push(`p.status = ?${args.length + 1}`); args.push(st); }
     if (url.searchParams.get('hidden') === '1') where.push('p.hidden = 1');
+    if (url.searchParams.get('highlight') === '1') where.push('p.highlight = 1');
+    const uploader = url.searchParams.get('uploader');
+    if (uploader && ID_RE.test(uploader)) { where.push(`p.uploader_id = ?${args.length + 1}`); args.push(uploader); }
+    // Faces: a person's face group, photos without faces, or with any known / unknown person
+    const person = url.searchParams.get('person');
+    if (person && ID_RE.test(person)) { where.push(`EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = ?${args.length + 1})`); args.push(person); }
+    const faces = url.searchParams.get('faces');
+    if (faces === 'none') where.push('p.face_count = 0');
+    if (faces === 'known' || faces === 'unknown') {
+      await refreshAutoLinks(env);
+      where.push(`EXISTS (SELECT 1 FROM faces f JOIN face_people fp ON fp.id = f.person_id WHERE f.photo_id = p.id AND fp.hidden = 0 AND ${faces === 'known' ? '' : 'NOT '}${KNOWN_SQL})`);
+    }
+    const fromTs = Number(url.searchParams.get('from')), toTs = Number(url.searchParams.get('to'));
+    if (fromTs > 0) { where.push(`p.sort_ts >= ?${args.length + 1}`); args.push(fromTs); }
+    if (toTs > 0) { where.push(`p.sort_ts < ?${args.length + 1}`); args.push(toTs); }
+  }
+  // Admins can ask for the total that matches the filters (first page only)
+  let total;
+  if (scope === 'admin' && session.isAdmin && url.searchParams.get('count') === '1' && !url.searchParams.get('cursor')) {
+    total = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM ${from} WHERE ${where.join(' AND ')}`).bind(...args).first()).n;
   }
   const cursor = url.searchParams.get('cursor');
   if (cursor) {
@@ -157,7 +178,7 @@ export async function list(request, env, session) {
   const { results } = await env.DB.prepare(sql).bind(...args).all();
   const page = results.slice(0, limit);
   const last = page[page.length - 1];
-  return json({ photos: page.map((r) => photoOut(r, session)), next: results.length > limit && last ? `${last.sort_ts}_${last.id}` : null });
+  return json({ photos: page.map((r) => photoOut(r, session)), next: results.length > limit && last ? `${last.sort_ts}_${last.id}` : null, total });
 }
 
 export async function counts(request, env, session) {
@@ -337,6 +358,20 @@ export async function bulk(request, env, session) {
     const allowed = [...own, ...links];
     if (session.isAdmin) await audit(env, session.user.id, 'bulk_delete', null, { n: allowed.length });
     return json({ ok: true, done: allowed.length });
+  }
+  if (action === 'move') {
+    // Admins: move many photos to another event and/or side at once
+    if (!session.isAdmin) throw new HttpError(403, 'Admins only');
+    const { results } = await env.DB.prepare(`SELECT id, event, side FROM photos WHERE id IN (${ph})`).bind(...ids).all();
+    const stmt = env.DB.prepare('UPDATE photos SET event = ?, side = ? WHERE id = ?');
+    const moves = results.map((p) => {
+      const event = body.event || p.event, side = body.side || p.side;
+      validEventSide(event, side);
+      return stmt.bind(event, side, p.id);
+    });
+    if (moves.length) await env.DB.batch(moves);
+    await audit(env, session.user.id, 'bulk_move', null, { n: moves.length, event: body.event || null, side: body.side || null });
+    return json({ ok: true, done: moves.length });
   }
   const set = { highlight: 'highlight = 1', unhighlight: 'highlight = 0', hide: 'hidden = 1', unhide: 'hidden = 0' }[action];
   if (!set) throw new HttpError(400, 'Unknown action');

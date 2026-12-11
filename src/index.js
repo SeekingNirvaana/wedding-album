@@ -7,6 +7,7 @@ import { createChallenge, submitChallenge, listFamily, removeFamily } from './li
 import { upload, upgrade, list, counts, remove, listCandidates, answerCandidate, serveImage, engage, zipDownload, bulk } from './lib/photos.js';
 import { handleAdmin, handleMod, deleteUser, CATEGORIES } from './lib/admin.js';
 import { processPhoto, scanGroup, hashExisting, lqipExisting } from './lib/faces.js';
+import { groupExisting, kickGrouping } from './lib/people.js';
 
 /** Face service container. Internet access is off: it can only be reached through this Worker. */
 export class FaceService extends Container {
@@ -136,7 +137,12 @@ async function scheduled(env) {
       env.DB.prepare("UPDATE face_groups SET status = 'revoked'"),
       env.DB.prepare("DELETE FROM candidates"),
       env.DB.prepare("UPDATE faces SET q = '', s = 0"),
+      // grouped faces keep their names, but the average faces are face data too
+      env.DB.prepare("UPDATE face_people SET q = '', s = 0 WHERE s != 0"),
     ]);
+  } else {
+    // Group faces from photos processed before face grouping existed (no-op once done)
+    await kickGrouping(env);
   }
 }
 
@@ -171,6 +177,9 @@ export default {
         } else if (job.type === 'scan' && ID_RE.test(job.groupId || '')) {
           const next = await scanGroup(env, job.groupId, Number(job.cursor) || 0);
           if (next) await env.JOBS.send({ type: 'scan', groupId: job.groupId, cursor: next });
+        } else if (job.type === 'group_faces') {
+          const next = await groupExisting(env, Number(job.cursor) || 0);
+          if (next) await env.JOBS.send({ type: 'group_faces', cursor: next });
         }
         msg.ack();
       } catch (e) {

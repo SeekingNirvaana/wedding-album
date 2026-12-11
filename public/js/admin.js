@@ -1,4 +1,4 @@
-import { api, h, fill, toast, thumbUrl } from './core.js';
+import { api, h, fill, toast, thumbUrl, cropUrl } from './core.js';
 import * as uploader from './uploader.js';
 import qrcode from '/vendor/qrcode.mjs';
 
@@ -45,7 +45,7 @@ function unlock() {
   } }, h('h2', {}, 'Admin'), h('p', { class: 'muted' }, 'Enter the admin passcode. It stays unlocked on this phone for 12 hours.'), code, err, h('button', { class: 'btn primary wide' }, 'Unlock')));
 }
 
-const TABS = ['Overview', 'People', 'Suggested', 'Photos', 'Family', 'Flags', 'Upload', 'Share', 'Log'];
+const TABS = ['Overview', 'People', 'Faces', 'Suggested', 'Photos', 'Family', 'Flags', 'Upload', 'Share', 'Log'];
 let MOD = '/api/admin'; // helpers use /api/mod for the few things they may do
 let body;
 function shell() {
@@ -60,7 +60,7 @@ function shell() {
 
 function show(tab) {
   document.querySelectorAll('.admin-tabs .chip').forEach((c, i) => c.classList.toggle('on', TABS[i] === tab));
-  ({ Overview, People, Suggested, Photos, Family, Flags, Upload, Share, Log })[tab]();
+  ({ Overview, People, Faces, Suggested, Photos, Family, Flags, Upload, Share, Log })[tab]();
 }
 
 async function Overview() {
@@ -148,53 +148,344 @@ function health(hl) {
     h('button', { class: 'btn small', onclick: () => { state.peopleFilter = 'stuck'; show('People'); } }, 'See who is stuck'));
 }
 
+// ---------------- Photos: combined filters, faces, bulk actions ----------------
+const PHOTO_FILTERS = () => ({ view: '', event: '', side: '', source: '', uploader: '', faces: '', person: '', personName: '' });
 async function Photos() {
-  const filters = { status: '', hidden: '' };
+  const f = Object.assign(PHOTO_FILTERS(), state.photoFilters || {});
+  state.photoFilters = f;
   const grid = h('div', { class: 'grid' });
   const more = h('button', { class: 'btn wide' }, 'Load more');
+  const summary = h('p', { class: 'muted small photo-sum' });
+  const selected = new Map(); // id -> photo
+  let shown = [];
+  let selecting = false;
   let cursor = null;
+  let loadSeq = 0;
   async function load(reset) {
-    if (reset) { cursor = null; fill(grid); }
+    const seq = ++loadSeq;
+    if (reset) { cursor = null; shown = []; selected.clear(); fill(grid); summary.textContent = 'Loading…'; }
     const q = new URLSearchParams({ scope: 'admin', limit: '60' });
-    if (filters.status) q.set('status', filters.status);
-    if (filters.hidden) q.set('hidden', '1');
-    if (cursor) q.set('cursor', cursor);
-    const r = await api('/api/photos?' + q);
+    if (f.view === 'processing' || f.view === 'failed') q.set('status', f.view);
+    if (f.view === 'hidden') q.set('hidden', '1');
+    if (f.view === 'highlights') q.set('highlight', '1');
+    for (const k of ['event', 'side', 'source', 'uploader', 'faces', 'person']) if (f[k]) q.set(k, f[k]);
+    if (cursor) q.set('cursor', cursor); else q.set('count', '1');
+    let r;
+    try { r = await api('/api/photos?' + q); } catch (e) { summary.textContent = e.message; return; }
+    if (seq !== loadSeq) return;
+    shown.push(...r.photos);
     grid.append(...r.photos.map(tile));
-    cursor = r.next; more.hidden = !cursor;
+    cursor = r.next; more.style.display = cursor ? '' : 'none';
+    clear.style.display = active() ? '' : 'none';
+    if (r.total !== undefined) summary.textContent = `${r.total} photo${r.total === 1 ? '' : 's'} match${active() ? '' : ' (everything)'}`;
+    syncBar();
   }
+  const active = () => Object.entries(f).some(([k, v]) => v && k !== 'personName');
   function tile(p) {
-    const el = h('button', { class: 'tile admin-tile' + (p.hidden ? ' is-hidden' : ''), onclick: () => edit(p, el) },
+    const el = h('button', { class: 'tile admin-tile' + (p.hidden ? ' is-hidden' : '') + (selected.has(p.id) ? ' picked' : ''), 'data-id': p.id, onclick: () => {
+      if (!selecting) return edit(p);
+      if (selected.has(p.id)) selected.delete(p.id); else selected.set(p.id, p);
+      el.classList.toggle('picked', selected.has(p.id)); syncBar();
+    } },
       h('img', { src: thumbUrl(p.id), loading: 'lazy', alt: '', onload: (e) => e.target.classList.add('in') }),
       p.highlight ? h('span', { class: 'badge-star' }) : null,
-      p.status !== 'ready' ? h('span', { class: 'badge-status' }, p.status) : null);
+      p.status !== 'ready' ? h('span', { class: 'badge-status' }, p.status) : null,
+      h('span', { class: 'pick-mark' }, '✓'));
     return el;
   }
-  function edit(p, el) {
+  function edit(p) {
     const ev = h('select', { class: 'field' }, config.events.map((e) => h('option', { value: e.id, selected: e.id === p.event }, e.name)));
     const sd = h('select', { class: 'field' }, ['groom', 'bride', 'joint'].map((s) => h('option', { value: s, selected: s === p.side }, config.sides[s].label)));
-    const wrap = h('div', { class: 'sheet-wrap open' });
-    const close = () => wrap.remove();
+    const facesBox = h('div', { class: 'photo-faces' }, h('p', { class: 'muted small' }, 'Looking for faces…'));
+    let close;
     const act = async (fn) => { try { await fn(); toast('Done'); close(); load(true); } catch (e) { toast(e.message); } };
-    wrap.addEventListener('click', (e) => { if (e.target === wrap) close(); });
-    wrap.append(h('div', { class: 'sheet', style: { transform: 'none' } },
+    close = openPanel(
       h('img', { src: `/img/view/${p.id}.jpg`, class: 'admin-preview', alt: '' }),
       h('p', { class: 'muted small' }, `${p.source}${p.credit ? ' · ' + p.credit : ''} · ${p.faces} faces · ${fmtDate(p.t)}`),
+      facesBox,
       h('div', { class: 'inline' }, ev, sd, h('button', { class: 'btn small', onclick: () => act(() => api(`/api/admin/photos/${p.id}`, { method: 'PATCH', body: { event: ev.value, side: sd.value } })) }, 'Move')),
       h('div', { class: 'admin-actions' },
         h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/photos/${p.id}`, { method: 'PATCH', body: { highlight: !p.highlight } })) }, p.highlight ? 'Remove from Highlights' : 'Add to Highlights'),
         h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/photos/${p.id}`, { method: 'PATCH', body: { hidden: !p.hidden } })) }, p.hidden ? 'Unhide' : 'Hide from everyone'),
         p.status === 'failed' ? h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/photos/${p.id}/reprocess`, { method: 'POST' })) }, 'Retry') : null,
         h('a', { class: 'btn', href: `/img/full/${p.id}.jpg?dl=1` }, 'Download'),
-        h('button', { class: 'btn danger', onclick: () => confirm('Delete permanently?') && act(() => api(`/api/admin/photos/${p.id}`, { method: 'DELETE' })) }, 'Delete'))));
-    document.body.append(wrap);
+        h('button', { class: 'btn danger', onclick: () => confirm('Delete permanently?') && act(() => api(`/api/admin/photos/${p.id}`, { method: 'DELETE' })) }, 'Delete')));
+    photoFaces(p, facesBox, () => { close(); });
   }
-  const seg = (label, apply) => h('button', { class: 'seg', onclick: (e) => { e.currentTarget.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.remove('on')); e.currentTarget.classList.add('on'); apply(); load(true); } }, label);
+  // Who is in this photo; tap a face to name it
+  async function photoFaces(p, box, closeSheet) {
+    let r;
+    try { r = await api(`/api/admin/people-faces/photo/${p.id}`); } catch (e) { fill(box, h('p', { class: 'err' }, e.message)); return; }
+    if (!r.faces.length) { fill(box, h('p', { class: 'muted small' }, 'No faces found in this photo.')); return; }
+    fill(box, h('p', { class: 'small' }, h('b', {}, 'Who is in this photo'), h('span', { class: 'muted' }, ' · tap a face to name it')),
+      h('div', { class: 'face-row' }, r.faces.map((fc) => h('button', { class: 'face-chip' + (fc.display ? ' known' : '') + (fc.hidden ? ' ignored' : ''), onclick: () => nameFace(fc, () => photoFaces(p, box, closeSheet), closeSheet) },
+        h('img', { src: cropUrl(fc.id), alt: '', loading: 'lazy', onerror: (e) => { e.target.replaceWith(h('span', { class: 'face-none' }, '?')); } }),
+        h('small', {}, fc.display || (fc.person ? (fc.hidden ? 'Ignored' : 'Unknown') : 'Too small'))))));
+  }
+
+  // ----- filters -----
+  const seg = (label, v) => h('button', { class: 'seg' + (f.view === v ? ' on' : ''), onclick: (e) => {
+    f.view = v; e.currentTarget.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.toggle('on', b === e.currentTarget)); load(true);
+  } }, label);
+  const sel = (key, opts, label) => {
+    const el = selectEl([['', label], ...opts], f[key], { onchange: (e) => { f[key] = e.target.value; if (key === 'person') f.personName = e.target.selectedOptions[0]?.textContent || ''; load(true); } });
+    el.classList.add('filter');
+    return el;
+  };
+  const sideOpts = ['groom', 'bride', 'joint'].map((s) => [s, config.sides[s].label]);
+  const uploaderSel = sel('uploader', f.uploader ? [[f.uploader, 'Selected uploader']] : [], 'Anyone uploaded');
+  const personSel = sel('person', f.person ? [[f.person, f.personName || 'Selected person']] : [], 'Any person');
+  api('/api/admin/uploaders').then((r) => {
+    fill(uploaderSel, h('option', { value: '' }, 'Anyone uploaded'), r.uploaders.map((u) => h('option', { value: u.id, selected: u.id === f.uploader }, `${u.name} ••${u.phone_last4} (${u.n})`)));
+  }).catch(() => {});
+  knownPeople().then((list) => {
+    const opts = list.filter((x) => x.known);
+    if (f.person && !opts.some((x) => x.id === f.person)) opts.unshift({ id: f.person, display: f.personName || 'Selected person', photos: '' });
+    fill(personSel, h('option', { value: '' }, 'Any person'), opts.map((x) => h('option', { value: x.id, selected: x.id === f.person }, x.display + (x.photos ? ` (${x.photos})` : ''))));
+  }).catch(() => {});
+  const filters = h('div', { class: 'filter-grid' },
+    sel('event', config.events.map((e) => [e.id, e.name]), 'All events'),
+    sel('side', sideOpts, 'All sides'),
+    sel('source', [['guest', 'Guests'], ['photographer', 'Photographer']], 'Guests and photographer'),
+    sel('faces', [['known', 'Known people in it'], ['unknown', 'Unknown people in it'], ['none', 'No faces']], 'Any faces'),
+    personSel, uploaderSel);
+  const clear = h('button', { class: 'link-btn', onclick: () => { state.photoFilters = PHOTO_FILTERS(); Photos(); } }, 'Clear filters');
+
+  // ----- select mode and bulk actions -----
+  const bar = h('div', { class: 'bulk-bar', hidden: true });
+  const selectBtn = h('button', { class: 'btn small', onclick: () => { selecting = !selecting; if (!selecting) clearSel(); syncBar(); } }, 'Select');
+  function clearSel() { selected.clear(); grid.querySelectorAll('.picked').forEach((t) => t.classList.remove('picked')); }
+  function syncBar() {
+    selectBtn.textContent = selecting ? 'Done' : 'Select';
+    grid.classList.toggle('selecting', selecting);
+    bar.hidden = !selecting;
+    if (!selecting) return;
+    const n = selected.size;
+    fill(bar,
+      h('b', {}, `${n} selected`),
+      h('button', { class: 'link-btn', onclick: () => { for (const p of shown) selected.set(p.id, p); grid.querySelectorAll('.tile').forEach((t) => t.classList.add('picked')); syncBar(); } }, `Select all ${shown.length} shown`),
+      n ? h('button', { class: 'link-btn', onclick: () => { clearSel(); syncBar(); } }, 'Clear') : null,
+      h('div', { class: 'bulk-btns' },
+        h('button', { class: 'btn small', disabled: !n, onclick: bulkMove }, 'Move…'),
+        h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('highlight', 'Added to Highlights') }, '★ Highlight'),
+        h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('unhighlight', 'Removed from Highlights') }, 'Un-highlight'),
+        h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('hide', 'Hidden') }, 'Hide'),
+        h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('unhide', 'Unhidden') }, 'Unhide'),
+        h('button', { class: 'btn small danger', disabled: !n, onclick: () => confirm(`Delete ${n} photos permanently?`) && bulkDo('delete', 'Deleted') }, 'Delete')));
+  }
+  async function bulkSend(body) {
+    const ids = [...selected.keys()];
+    let done = 0;
+    for (let i = 0; i < ids.length; i += 200) {
+      const r = await api('/api/photos/bulk', { method: 'POST', body: { ...body, ids: ids.slice(i, i + 200) } });
+      done += r.done || 0;
+    }
+    return done;
+  }
+  async function bulkDo(action, msg) {
+    try { const n = await bulkSend({ action }); toast(`${msg}: ${n}`); clearSel(); load(true); } catch (e) { toast(e.message); }
+  }
+  function bulkMove() {
+    const ev = selectEl([['', 'Keep each photo’s event'], ...config.events.map((e) => [e.id, e.name])], '');
+    const sd = selectEl([['', 'Keep each photo’s side'], ...sideOpts], '');
+    const err = h('p', { class: 'err' });
+    ev.onchange = () => {
+      const e = config.events.find((x) => x.id === ev.value);
+      if (e && e.sides.length === 1) sd.value = e.sides[0];
+    };
+    const close = openPanel(h('h2', {}, `Move ${selected.size} photos`),
+      h('label', { class: 'small muted' }, 'Event', ev), h('label', { class: 'small muted' }, 'Side', sd),
+      h('p', { class: 'muted small' }, 'Mehendi and Haldi need Groom’s or Bride’s side; Shaadi and Vidai are joint.'), err,
+      h('button', { class: 'btn primary wide', onclick: async () => {
+        if (!ev.value && !sd.value) { err.textContent = 'Pick an event or a side'; return; }
+        try { const n = await bulkSend({ action: 'move', event: ev.value || undefined, side: sd.value || undefined }); toast(`Moved ${n}`); close(); clearSel(); load(true); } catch (e) { err.textContent = e.message; }
+      } }, 'Move'));
+  }
+
   more.onclick = () => load(false);
-  fill(body, h('div', { class: 'side-toggle' },
-    seg('All', () => { filters.status = ''; filters.hidden = ''; }), seg('Processing', () => { filters.status = 'processing'; filters.hidden = ''; }),
-    seg('Failed', () => { filters.status = 'failed'; filters.hidden = ''; }), seg('Hidden', () => { filters.status = ''; filters.hidden = '1'; })), grid, more);
+  fill(body,
+    h('div', { class: 'card photo-filters' },
+      h('div', { class: 'side-toggle wrap' }, seg('All', ''), seg('Highlights', 'highlights'), seg('Hidden', 'hidden'), seg('Processing', 'processing'), seg('Failed', 'failed')),
+      filters,
+      h('div', { class: 'filter-foot' }, summary, clear, selectBtn)),
+    bar, grid, more);
   load(true);
+}
+
+// ---------------- Faces: everyone found in the photos, known and unknown ----------------
+let knownCache = null;
+function facesData(fresh) {
+  if (!knownCache || fresh) knownCache = api('/api/admin/people-faces').catch((e) => { knownCache = null; throw e; });
+  return knownCache;
+}
+const knownPeople = (fresh) => facesData(fresh).then((r) => r.people);
+let peopleListCache = null;
+const peopleList = () => (peopleListCache ||= api('/api/admin/users').then((r) => r.users).catch((e) => { peopleListCache = null; throw e; }));
+
+function showPhotosOf(person) {
+  state.photoFilters = { ...PHOTO_FILTERS(), person: person.id, personName: person.display || 'Unknown person' };
+  show('Photos');
+}
+
+/** Name one face from a photo. Unknown group: the name goes to everyone in the group. Known: corrects just this face. */
+async function nameFace(fc, done, closeOuter) {
+  const list = await knownPeople().catch(() => []);
+  const known = list.filter((x) => x.known && x.id !== fc.person);
+  const input = h('input', { class: 'field', placeholder: 'Name, e.g. Mama ji', list: 'face-names', maxlength: 40, });
+  const err = h('p', { class: 'err' });
+  const groupWide = !fc.display && fc.person;
+  const save = async () => {
+    const name = input.value.trim();
+    if (!name) { err.textContent = 'Type a name'; return; }
+    const match = known.find((x) => x.display.toLowerCase() === name.toLowerCase());
+    try {
+      if (groupWide) {
+        if (match) await api(`/api/admin/people-faces/${fc.person}/merge`, { method: 'POST', body: { into: match.id } });
+        else await api(`/api/admin/people-faces/${fc.person}`, { method: 'PATCH', body: { name } });
+      } else {
+        await api(`/api/admin/people-faces/face/${fc.id}`, { method: 'POST', body: match ? { to: match.id } : { name } });
+      }
+      knownCache = null; toast(`Named ${name}`); close(); done();
+    } catch (e) { err.textContent = e.message; }
+  };
+  const close = openPanel(
+    h('div', { class: 'face-head' }, h('img', { src: cropUrl(fc.id), alt: '' }),
+      h('div', {}, h('h2', {}, fc.display || 'Unknown person'),
+        fc.matched && fc.matched !== fc.display ? h('p', { class: 'muted small' }, `Face setup says: ${fc.matched}`) : null,
+        h('p', { class: 'muted small' }, fc.person ? `In ${fc.photos} photo${fc.photos === 1 ? '' : 's'}` : 'Too small or blurry to group with other photos'))),
+    h('datalist', { id: 'face-names' }, known.map((x) => h('option', { value: x.display }))),
+    input,
+    h('p', { class: 'muted small' }, groupWide
+      ? `${fc.photos > 1 ? `The name is given to this person in all ${fc.photos} photos.` : 'Names this person.'} Pick an existing name to join them with that person.`
+      : fc.display ? `Wrong person? Type the right name to correct this face only.` : 'Names this face.'),
+    err,
+    h('button', { class: 'btn primary wide', onclick: save }, groupWide ? `Name in ${fc.photos} photo${fc.photos === 1 ? '' : 's'}` : 'Save name'),
+    h('div', { class: 'admin-actions' },
+      fc.display && fc.person ? h('button', { class: 'btn', onclick: async () => {
+        try { await api(`/api/admin/people-faces/face/${fc.id}`, { method: 'POST', body: {} }); knownCache = null; toast('Taken out of that person'); close(); done(); } catch (e) { toast(e.message); }
+      } }, `Not ${fc.display}`) : null,
+      fc.person ? h('button', { class: 'btn', onclick: () => { close(); closeOuter?.(); showPhotosOf({ id: fc.person, display: fc.display }); } }, 'All their photos') : null));
+  setTimeout(() => input.focus(), 50);
+}
+
+async function Faces() {
+  let view = state.facesView || 'unknown';
+  let singles = null;
+  const q = h('input', { class: 'field', placeholder: 'Search a name' });
+  const list = h('div', { class: 'face-grid' });
+  const status = h('p', { class: 'muted small' });
+  const segs = h('div', { class: 'side-toggle wrap' });
+  let data = null;
+  async function load(fresh = true) {
+    if (fresh || !data) {
+      fill(list, h('p', { class: 'muted pad' }, 'Loading faces…'));
+      try { data = await facesData(true); } catch (e) { fill(list, h('p', { class: 'err pad' }, e.message)); return; }
+    }
+    render();
+  }
+  function render() {
+    const ppl = data.people;
+    const counts = { known: 0, unknown: 0, ignored: 0 };
+    let singleCount = 0;
+    for (const p of ppl) {
+      counts[p.hidden ? 'ignored' : p.known ? 'known' : 'unknown'] += 1;
+      if (!p.hidden && !p.known && p.photos <= 1) singleCount += 1;
+    }
+    // People seen in one photo only are mostly noise in a big album; show them by default while the list is short
+    if (singles === null) singles = counts.unknown - singleCount < 12;
+    const segBtn = (v, label) => h('button', { class: 'seg' + (view === v ? ' on' : ''), onclick: () => { view = v; state.facesView = v; render(); } }, `${label} (${counts[v]})`);
+    fill(segs, segBtn('unknown', 'Unknown'), segBtn('known', 'Known'), segBtn('ignored', 'Ignored'),
+      view === 'unknown' ? h('label', { class: 'seg check' }, h('input', { type: 'checkbox', checked: singles, onchange: (e) => { singles = e.target.checked; render(); } }), ' Include people in only one photo') : null);
+    status.textContent = [
+      data.ungrouped ? `Grouping faces from older photos: ${data.ungrouped} left. Refresh in a few minutes.` : null,
+      data.tooSmall ? `${data.tooSmall} faces are too small or blurry to group.` : null,
+    ].filter(Boolean).join(' ');
+    const term = q.value.trim().toLowerCase();
+    const rows = ppl.filter((p) => (view === 'ignored' ? p.hidden : !p.hidden && (view === 'known' ? p.known : !p.known && (singles || p.photos > 1))))
+      .filter((p) => !term || (p.display || '').toLowerCase().includes(term));
+    const shownRows = rows.slice(0, 300);
+    fill(list, rows.length ? [
+      ...shownRows.map((p) => h('button', { class: 'face-card', onclick: () => person(p) },
+        p.face ? h('img', { src: cropUrl(p.face), alt: '', loading: 'lazy' }) : h('span', { class: 'face-none' }, '?'),
+        h('b', {}, p.display || 'Unknown'),
+        h('small', {}, `${p.photos} photo${p.photos === 1 ? '' : 's'}${p.recognised && !p.name && !p.linked ? ' · from face setup' : ''}`))),
+      rows.length > shownRows.length ? h('p', { class: 'muted small pad full' }, `Showing the ${shownRows.length} people in the most photos. Search to find others.`) : null,
+    ] : h('p', { class: 'muted pad full' }, view === 'unknown' ? (singleCount && !singles ? `${singleCount} people appear in only one photo. Tick the box above to see them.` : 'Nobody unknown here.')
+      : view === 'known' ? 'Nobody named yet. Open Unknown and give names.' : 'Nothing ignored.'));
+  }
+
+  async function person(p) {
+    const known = data.people.filter((x) => x.known && x.id !== p.id);
+    // Same person split into more than one group (e.g. recognised twice from face setup): offer to join them
+    const twins = p.display ? known.filter((x) => x.display === p.display && !x.hidden) : [];
+    const name = h('input', { class: 'field', placeholder: 'Name, e.g. Mama ji', value: p.name || '', list: 'face-names-2', maxlength: 40 });
+    const link = h('input', { class: 'field', placeholder: 'Type to pick from your People list', list: 'people-names', value: p.userName ? p.userName : '' });
+    const linkList = h('datalist', { id: 'people-names' });
+    let users = [];
+    peopleList().then((us) => { users = us; fill(linkList, us.map((u) => h('option', { value: `${u.name} ••${u.phone_last4}` }))); }).catch(() => {});
+    const err = h('p', { class: 'err' });
+    const facesBox = h('div', { class: 'face-picks' }, h('p', { class: 'muted small' }, 'Loading…'));
+    const act = async (fn, msg) => { try { const r = await fn(); toast(r?.mergedInto ? `${msg} (joined with the existing person)` : msg); close(); knownCache = null; load(); } catch (e) { err.textContent = e.message; } };
+    const saveName = () => {
+      const v = name.value.trim();
+      const match = v && known.find((x) => x.display.toLowerCase() === v.toLowerCase());
+      if (match) return act(() => api(`/api/admin/people-faces/${p.id}/merge`, { method: 'POST', body: { into: match.id } }), `Joined with ${match.display}`);
+      return act(() => api(`/api/admin/people-faces/${p.id}`, { method: 'PATCH', body: { name: v } }), v ? `Named ${v}` : 'Name removed');
+    };
+    const saveLink = () => {
+      const v = link.value.trim();
+      const u = users.find((x) => `${x.name} ••${x.phone_last4}` === v) || users.filter((x) => x.name.toLowerCase() === v.toLowerCase()).at(0);
+      if (!u) { err.textContent = 'Pick someone from the list'; return; }
+      return act(() => api(`/api/admin/people-faces/${p.id}`, { method: 'PATCH', body: { userId: u.id } }), `Linked to ${u.name}`);
+    };
+    const close = openPanel(
+      h('div', { class: 'face-head' }, p.face ? h('img', { src: cropUrl(p.face), alt: '' }) : null,
+        h('div', {}, h('h2', {}, p.display || 'Unknown person'),
+          h('p', { class: 'muted small' }, `${p.photos} photo${p.photos === 1 ? '' : 's'} · ${p.faces} face${p.faces === 1 ? '' : 's'}`),
+          p.recognisedAs ? h('p', { class: 'muted small' }, `Recognised by face setup as ${p.recognisedAs}`) : null)),
+      h('button', { class: 'btn primary wide', onclick: () => { close(); showPhotosOf(p); } }, `See ${p.photos} photo${p.photos === 1 ? '' : 's'}`),
+      h('h3', { class: 'sheet-h' }, 'Name'),
+      h('datalist', { id: 'face-names-2' }, known.map((x) => h('option', { value: x.display }))),
+      h('div', { class: 'inline' }, name, h('button', { class: 'btn small', onclick: saveName }, 'Save')),
+      h('p', { class: 'muted small' }, 'Only you see this name. Pick an existing name if this is the same person, and the two are joined.'),
+      h('h3', { class: 'sheet-h' }, 'Someone in your People list?'),
+      linkList,
+      h('div', { class: 'inline' }, link, h('button', { class: 'btn small', onclick: saveLink }, 'Link')),
+      p.userId ? h('button', { class: 'btn wide', onclick: () => confirm(`Show these photos in ${p.userName}'s own album? Their clearest faces here are added to ${p.userName}'s face setup, so new photos of them are found too.`)
+        && act(() => api(`/api/admin/people-faces/${p.id}/share`, { method: 'POST' }), `Added to ${p.userName}'s album`) }, `Show these photos to ${p.userName}`) : null,
+      twins.length ? h('button', { class: 'btn wide', onclick: () => act(async () => {
+        for (const t of twins) await api(`/api/admin/people-faces/${t.id}/merge`, { method: 'POST', body: { into: p.id } });
+      }, `Joined ${twins.length + 1} groups`) }, `Join the ${twins.length} other group${twins.length === 1 ? '' : 's'} named ${p.display}`) : null,
+      err,
+      h('div', { class: 'admin-actions' },
+        p.linked ? h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/people-faces/${p.id}`, { method: 'PATCH', body: { userId: null } }), 'Unlinked') }, 'Unlink from People') : null,
+        h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/people-faces/${p.id}`, { method: 'PATCH', body: { hidden: !p.hidden } }), p.hidden ? 'Back in the list' : 'Ignored') },
+          p.hidden ? 'Stop ignoring' : 'Ignore (stranger, staff)')),
+      h('h3', { class: 'sheet-h' }, 'Faces in this group'),
+      h('p', { class: 'muted small' }, 'Tap ✕ on any face that is someone else.'),
+      facesBox);
+    try {
+      const r = await api(`/api/admin/people-faces/${p.id}`);
+      fill(facesBox, r.faces.map((fc) => {
+        const el = h('div', { class: 'face-pick' },
+          h('img', { src: cropUrl(fc.id), alt: '', loading: 'lazy' }),
+          h('button', { class: 'face-x', title: 'Not this person', onclick: async () => {
+            try { await api(`/api/admin/people-faces/face/${fc.id}`, { method: 'POST', body: {} }); el.remove(); knownCache = null; } catch (e) { toast(e.message); }
+          } }, '✕'));
+        return el;
+      }));
+    } catch (e) { fill(facesBox, h('p', { class: 'err' }, e.message)); }
+  }
+
+  q.addEventListener('input', () => { clearTimeout(q.t); q.t = setTimeout(render, 200); });
+  fill(body,
+    h('div', { class: 'card' },
+      h('h3', {}, 'Faces'),
+      h('p', { class: 'muted small' }, 'Every clear face in the album is grouped with the same person’s face in other photos. Known people have a name, are linked to your People list, or set up their face. Give unknown people a name to filter photos by them. Names are only for you; they do not change who can see a photo.'),
+      q, segs, status,
+      h('button', { class: 'btn small', onclick: async () => { try { await api('/api/admin/people-faces/group', { method: 'POST' }); } catch { /* */ } load(); } }, 'Refresh')),
+    list);
+  load();
 }
 
 async function Family() {
