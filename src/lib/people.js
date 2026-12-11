@@ -103,25 +103,42 @@ export async function groupFaces(env, faces) {
   return stmts;
 }
 
-/** Background job: group faces found before grouping existed. Returns the next cursor, or null when done. */
+const setSetting = (env, key, value) => env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').bind(key, String(value)).run();
+
+/**
+ * Background job: group faces found before grouping existed. Works through pages for up to ~20 seconds,
+ * then hands over to the next job. Returns the next cursor, or null when done.
+ */
 export async function groupExisting(env, cursor = 0) {
-  const { results } = await env.DB.prepare(
-    `SELECT id, photo_id, quality, q, s FROM faces WHERE id > ? AND person_id IS NULL AND quality >= ? AND s > 0 ORDER BY id LIMIT ${PAGE}`,
-  ).bind(cursor, MIN_QUALITY).all();
-  if (!results.length) return null;
-  const stmts = await groupFaces(env, results);
-  for (let i = 0; i < stmts.length; i += 80) await env.DB.batch(stmts.slice(i, i + 80));
-  await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('faces_grouped_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(String(now())).run();
-  return results.length === PAGE ? results[results.length - 1].id : null;
+  const started = now();
+  try {
+    while (now() - started < 20_000) {
+      const { results } = await env.DB.prepare(
+        `SELECT id, photo_id, quality, q, s FROM faces WHERE id > ? AND person_id IS NULL AND quality >= ? AND s > 0 ORDER BY id LIMIT ${PAGE}`,
+      ).bind(cursor, MIN_QUALITY).all();
+      if (!results.length) { cursor = null; break; }
+      const stmts = await groupFaces(env, results);
+      for (let i = 0; i < stmts.length; i += 80) await env.DB.batch(stmts.slice(i, i + 80));
+      await setSetting(env, 'faces_grouped_at', now());
+      if (results.length < PAGE) { cursor = null; break; }
+      cursor = results[results.length - 1].id;
+    }
+    await setSetting(env, 'faces_group_error', '');
+    return cursor;
+  } catch (e) {
+    // Shown in the admin Faces tab, so a stuck run is visible
+    await setSetting(env, 'faces_group_error', `${new Date().toISOString()} ${String(e?.message || e).slice(0, 300)}`).catch(() => {});
+    throw e;
+  }
 }
 
-/** Start grouping old faces unless a run made progress in the last 10 minutes. */
+/** Start grouping old faces unless a run made progress in the last 3 minutes. */
 export async function kickGrouping(env, force = false) {
   const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM faces WHERE person_id IS NULL AND quality >= ? AND s > 0').bind(MIN_QUALITY).first();
   if (!left.n) return 0;
   const last = Number((await getSettings(env, true)).faces_grouped_at || 0);
-  if (force || now() - last > 10 * 60_000) {
-    await env.DB.prepare("INSERT INTO settings (key, value) VALUES ('faces_grouped_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(String(now())).run();
+  if (force || now() - last > 3 * 60_000) {
+    await setSetting(env, 'faces_grouped_at', now());
     await env.JOBS.send({ type: 'group_faces', cursor: 0 });
   }
   return left.n;
@@ -182,6 +199,17 @@ async function listPeople(env) {
     env.DB.prepare('SELECT COUNT(*) AS n FROM faces WHERE person_id IS NULL AND quality >= ? AND s > 0').bind(MIN_QUALITY).first(),
     env.DB.prepare('SELECT COUNT(*) AS n FROM faces WHERE person_id IS NULL AND quality < ?').bind(MIN_QUALITY).first(),
   ]);
+  // Everyone with a face set up: all photos their face setup found, plus photos of their face groups here
+  const { results: idPhotos } = await env.DB.prepare(
+    `SELECT gid, COUNT(DISTINCT photo_id) AS n FROM (
+       SELECT group_id AS gid, photo_id FROM access WHERE reason != 'upload' AND group_id != ''
+       UNION SELECT COALESCE(g.id, fp.auto_group) AS gid, f.photo_id FROM faces f JOIN face_people fp ON fp.id = f.person_id
+         LEFT JOIN face_groups g ON g.user_id = fp.user_id AND g.kind = 'self' AND g.status = 'active'
+        WHERE fp.merged_into IS NULL AND (fp.auto_group IS NOT NULL OR g.id IS NOT NULL)
+     ) WHERE gid IS NOT NULL GROUP BY gid`).all();
+  const idCount = new Map(idPhotos.map((r) => [r.gid, r.n]));
+  const selfOf = new Map(autos.filter((g) => g.kind === 'self').map((g) => [g.user_id, g.id]));
+  const st = await getSettings(env, true);
   const rep = new Map(reps.map((r) => [r.person_id, r.id]));
   const auto = new Map(autos.map((g) => [g.id, g]));
   const people = rows.map((r) => {
@@ -193,10 +221,15 @@ async function listPeople(env) {
       userId: r.user_id || (a && a.kind === 'self' ? a.user_id : null), userName: r.user_name || (a && a.kind === 'self' ? a.name : null),
       linked: !!r.user_id, recognised: !!a, recognisedAs: autoName,
       known: !!display,
+      identity: (r.user_id && selfOf.get(r.user_id)) || r.auto_group || null,
     };
   });
+  for (const p of people) p.identityPhotos = p.identity ? idCount.get(p.identity) || p.photos : null;
   people.sort((a, b) => b.photos - a.photos);
-  return { people, ungrouped: left.n, tooSmall: low.n };
+  return {
+    people, ungrouped: left.n, tooSmall: low.n,
+    groupedAt: Number(st.faces_grouped_at || 0) || null, groupError: st.faces_group_error || null,
+  };
 }
 
 async function findSameName(env, name, exceptId) {
