@@ -14,9 +14,9 @@
   "preview_urls": false,
   "vars": {
     "ENVIRONMENT": "production",
-    "OTP_PROVIDER": "messagecentral",
+    "OTP_PROVIDER": "firebase",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAF_kbl1ZY8glVk1_",
-    "FIREBASE_PROJECT_ID": "",
+    "FIREBASE_PROJECT_ID": "anoopsanghmitra",
     "FIREBASE_API_KEY": "",
     "FACE_INSTANCES": "3"
   },
