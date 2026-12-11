@@ -3,6 +3,7 @@ import { getSettings, setSettings, audit, bumpTemplatesVersion, peek } from './s
 import { validEventSide, deletePhoto } from './photos.js';
 import { phoneHmac, ACCESS } from './auth.js';
 import { normalizeIndianMobile } from './otp.js';
+import { eventForTime } from '../config.js';
 import { callFace, activeGroups, decodeEmb, groupScore, addTemplates } from './faces.js';
 
 const SETTING_RULES = {
@@ -172,6 +173,13 @@ export async function handleAdmin(request, env, session, url, ctx) {
   }
 
   if (path === '/suggestions' && method === 'GET') return json(await suggestions(env));
+
+  // Re-sort Mehendi / Haldi / Moments photos by the time they were taken, using each side's own windows.
+  // { apply: false } only reports what would move; { apply: true } moves them.
+  if (path === '/resort' && method === 'POST') {
+    const body = await readJson(request);
+    return json(await resortByTime(env, admin, body.apply === true));
+  }
 
   m = path.match(/^\/photos\/([0-9a-f-]{36})$/);
   if (m && method === 'PATCH') {
@@ -431,4 +439,42 @@ export async function handleMod(request, env, session, url) {
     return json({ ok: true });
   }
   throw new HttpError(404, 'Not found');
+}
+
+const RESORT_TO = new Set(['mehendi', 'haldi']);
+
+async function resortByTime(env, admin, apply) {
+  const { results } = await env.DB.prepare(
+    `SELECT id, event, side, taken_at FROM photos
+     WHERE taken_at IS NOT NULL AND status != 'failed' AND side IN ('groom', 'bride') AND event IN ('mehendi', 'haldi', 'other')`,
+  ).all();
+  const moves = [];
+  const summary = {};
+  const hours = {}; // photos per side, IST hour and current event, to check the windows against
+  for (const p of results) {
+    const hr = new Date(p.taken_at + 19_800_000).toISOString().slice(0, 13).replace('T', ' ') + ':00';
+    const hk = `${p.side}|${hr}|${p.event}`;
+    hours[hk] = (hours[hk] || 0) + 1;
+    const target = eventForTime(p.taken_at, p.side);
+    // Only move into Mehendi or Haldi; photos outside every window stay where they are
+    if (!target || target.id === p.event || !RESORT_TO.has(target.id)) continue;
+    moves.push({ id: p.id, from: p.event, to: target.id });
+    const k = `${p.side}|${p.event}|${target.id}`;
+    summary[k] = (summary[k] || 0) + 1;
+  }
+  if (apply && moves.length) {
+    const stmt = env.DB.prepare('UPDATE photos SET event = ? WHERE id = ? AND event = ?');
+    for (let i = 0; i < moves.length; i += 100) {
+      await env.DB.batch(moves.slice(i, i + 100).map((m) => stmt.bind(m.to, m.id, m.from)));
+    }
+    await audit(env, admin, 'photos_resort', null, { moved: moves.length, summary });
+  }
+  return {
+    applied: apply,
+    checked: results.length,
+    moved: moves.length,
+    summary: Object.entries(summary).map(([k, n]) => { const [side, from, to] = k.split('|'); return { side, from, to, n }; }),
+    hours: Object.entries(hours).map(([k, n]) => { const [side, hour, event] = k.split('|'); return { side, hour, event, n }; })
+      .sort((a, b) => a.side.localeCompare(b.side) || a.hour.localeCompare(b.hour)),
+  };
 }
