@@ -322,6 +322,9 @@ const knownPeople = (fresh) => facesData(fresh).then((r) => r.people);
 let peopleListCache = null;
 const peopleList = () => (peopleListCache ||= api('/api/admin/users').then((r) => r.users).catch((e) => { peopleListCache = null; throw e; }));
 
+/** Same person: same face setup, same People entry, or same name */
+const idKey = (p) => (p.identity ? 'g:' + p.identity : p.userId ? 'u:' + p.userId : p.display ? 'n:' + p.display.toLowerCase() : 'c:' + p.id);
+
 function showPhotosOf(person) {
   state.photoFilters = { ...PHOTO_FILTERS(), person: person.id, personName: person.display || 'Unknown person' };
   show('Photos');
@@ -391,24 +394,42 @@ async function Faces() {
       counts[p.hidden ? 'ignored' : p.known ? 'known' : 'unknown'] += 1;
       if (!p.hidden && !p.known && p.photos <= 1) singleCount += 1;
     }
+    counts.known = new Set(ppl.filter((p) => p.known && !p.hidden).map(idKey)).size;
     // People seen in one photo only are mostly noise in a big album; show them by default while the list is short
     if (singles === null) singles = counts.unknown - singleCount < 12;
     const segBtn = (v, label) => h('button', { class: 'seg' + (view === v ? ' on' : ''), onclick: () => { view = v; state.facesView = v; render(); } }, `${label} (${counts[v]})`);
     fill(segs, segBtn('unknown', 'Unknown'), segBtn('known', 'Known'), segBtn('ignored', 'Ignored'),
       view === 'unknown' ? h('label', { class: 'seg check' }, h('input', { type: 'checkbox', checked: singles, onchange: (e) => { singles = e.target.checked; render(); } }), ' Include people in only one photo') : null);
+    const ago = data.groupedAt ? Math.round((Date.now() - data.groupedAt) / 60000) : null;
     status.textContent = [
-      data.ungrouped ? `Grouping faces from older photos: ${data.ungrouped} left. Refresh in a few minutes.` : null,
+      data.ungrouped ? `Grouping faces from older photos: ${data.ungrouped} left${ago !== null ? ` (last progress ${ago <= 0 ? 'just now' : ago + ' min ago'})` : ''}. Refresh to update.` : null,
+      data.ungrouped && data.groupError ? `Last problem: ${data.groupError}` : null,
       data.tooSmall ? `${data.tooSmall} faces are too small or blurry to group.` : null,
     ].filter(Boolean).join(' ');
     const term = q.value.trim().toLowerCase();
-    const rows = ppl.filter((p) => (view === 'ignored' ? p.hidden : !p.hidden && (view === 'known' ? p.known : !p.known && (singles || p.photos > 1))))
+    let rows = ppl.filter((p) => (view === 'ignored' ? p.hidden : !p.hidden && (view === 'known' ? p.known : !p.known && (singles || p.photos > 1))))
       .filter((p) => !term || (p.display || '').toLowerCase().includes(term));
+    if (view === 'known') {
+      // One card per person: their face groups together, counted with every photo their face setup found
+      const by = new Map();
+      for (const p of rows) {
+        const k = idKey(p);
+        const cur = by.get(k);
+        if (!cur) by.set(k, { ...p, groups: [p], photos: p.identityPhotos || p.photos });
+        else {
+          cur.groups.push(p);
+          if (!p.identity) cur.photos += p.photos;
+          if (p.photos > cur.groups[0].photos) Object.assign(cur, { id: p.id, face: p.face, faces: p.faces });
+        }
+      }
+      rows = [...by.values()].sort((a, b) => b.photos - a.photos);
+    }
     const shownRows = rows.slice(0, 300);
     fill(list, rows.length ? [
       ...shownRows.map((p) => h('button', { class: 'face-card', onclick: () => person(p) },
         p.face ? h('img', { src: cropUrl(p.face), alt: '', loading: 'lazy' }) : h('span', { class: 'face-none' }, '?'),
         h('b', {}, p.display || 'Unknown'),
-        h('small', {}, `${p.photos} photo${p.photos === 1 ? '' : 's'}${p.recognised && !p.name && !p.linked ? ' · from face setup' : ''}`))),
+        h('small', {}, `${p.photos} photo${p.photos === 1 ? '' : 's'}${p.identity ? ' · face set up' : ''}`))),
       rows.length > shownRows.length ? h('p', { class: 'muted small pad full' }, `Showing the ${shownRows.length} people in the most photos. Search to find others.`) : null,
     ] : h('p', { class: 'muted pad full' }, view === 'unknown' ? (singleCount && !singles ? `${singleCount} people appear in only one photo. Tick the box above to see them.` : 'Nobody unknown here.')
       : view === 'known' ? 'Nobody named yet. Open Unknown and give names.' : 'Nothing ignored.'));
@@ -417,7 +438,7 @@ async function Faces() {
   async function person(p) {
     const known = data.people.filter((x) => x.known && x.id !== p.id);
     // Same person split into more than one group (e.g. recognised twice from face setup): offer to join them
-    const twins = p.display ? known.filter((x) => x.display === p.display && !x.hidden) : [];
+    const twins = known.filter((x) => !x.hidden && idKey(x) === idKey(p));
     const name = h('input', { class: 'field', placeholder: 'Name, e.g. Mama ji', value: p.name || '', list: 'face-names-2', maxlength: 40 });
     const link = h('input', { class: 'field', placeholder: 'Type to pick from your People list', list: 'people-names', value: p.userName ? p.userName : '' });
     const linkList = h('datalist', { id: 'people-names' });
@@ -444,6 +465,7 @@ async function Faces() {
           h('p', { class: 'muted small' }, `${p.photos} photo${p.photos === 1 ? '' : 's'} · ${p.faces} face${p.faces === 1 ? '' : 's'}`),
           p.recognisedAs ? h('p', { class: 'muted small' }, `Recognised by face setup as ${p.recognisedAs}`) : null)),
       h('button', { class: 'btn primary wide', onclick: () => { close(); showPhotosOf(p); } }, `See ${p.photos} photo${p.photos === 1 ? '' : 's'}`),
+      p.identity ? h('p', { class: 'muted small' }, 'Includes every photo their face setup found, also ones where the face was too small to group here.') : null,
       h('h3', { class: 'sheet-h' }, 'Name'),
       h('datalist', { id: 'face-names-2' }, known.map((x) => h('option', { value: x.display }))),
       h('div', { class: 'inline' }, name, h('button', { class: 'btn small', onclick: saveName }, 'Save')),
@@ -455,7 +477,7 @@ async function Faces() {
         && act(() => api(`/api/admin/people-faces/${p.id}/share`, { method: 'POST' }), `Added to ${p.userName}'s album`) }, `Show these photos to ${p.userName}`) : null,
       twins.length ? h('button', { class: 'btn wide', onclick: () => act(async () => {
         for (const t of twins) await api(`/api/admin/people-faces/${t.id}/merge`, { method: 'POST', body: { into: p.id } });
-      }, `Joined ${twins.length + 1} groups`) }, `Join the ${twins.length} other group${twins.length === 1 ? '' : 's'} named ${p.display}`) : null,
+      }, `Joined ${twins.length + 1} groups`) }, `Join ${twins.length} more face group${twins.length === 1 ? '' : 's'} of ${p.display} into one`) : null,
       err,
       h('div', { class: 'admin-actions' },
         p.linked ? h('button', { class: 'btn', onclick: () => act(() => api(`/api/admin/people-faces/${p.id}`, { method: 'PATCH', body: { userId: null } }), 'Unlinked') }, 'Unlink from People') : null,
