@@ -132,8 +132,8 @@ export async function processPhoto(env, photoId, upgrade = false) {
     const outcomes = decideFace(settings, groups, decodeEmb(f.emb.q, f.emb.s), f.quality);
     stmts.push(...outcomeStatements(env, outcomes, row.id, photoId));
   }
-  stmts.push(env.DB.prepare("UPDATE photos SET status = 'ready', w = ?, h = ?, face_count = ?, bytes = ?, sharp = ?, exposure = ? WHERE id = ?")
-    .bind(out.w, out.h, out.faces.length, Math.floor(out.full.length * 0.75), out.scene?.sharp ?? null, out.scene?.exposure ?? null, photoId));
+  stmts.push(env.DB.prepare("UPDATE photos SET status = 'ready', w = ?, h = ?, face_count = ?, bytes = ?, sharp = ?, exposure = ?, lqip = ? WHERE id = ?")
+    .bind(out.w, out.h, out.faces.length, Math.floor(out.full.length * 0.75), out.scene?.sharp ?? null, out.scene?.exposure ?? null, okLqip(out.lqip), photoId));
   await env.DB.batch(stmts);
   await env.PHOTOS.delete(`orig/${photoId}.jpg`);
   await storeAndDedupe(env, photoId, out.hash);
@@ -148,6 +148,21 @@ export async function hashExisting(env, photoId) {
   const res = await callFace(env, '/hash', { method: 'POST', body: await obj.arrayBuffer(), headers: { 'content-type': 'image/jpeg' } });
   if (!res.ok) throw new Error('hash ' + res.status);
   await storeAndDedupe(env, photoId, await res.json());
+}
+
+const okLqip = (v) => (typeof v === 'string' && /^data:image\/(webp|jpeg);base64,[A-Za-z0-9+/=]+$/.test(v) && v.length < 4000 ? v : null);
+
+/** Tiny blurred preview for a photo processed before previews existed (from its thumbnail). */
+export async function lqipExisting(env, photoId) {
+  const p = await env.DB.prepare("SELECT id FROM photos WHERE id = ? AND status = 'ready' AND lqip IS NULL").bind(photoId).first();
+  if (!p) return;
+  const obj = await env.PHOTOS.get(`thumb/${photoId}.jpg`);
+  const res = obj ? await callFace(env, '/lqip', { method: 'POST', body: await obj.arrayBuffer(), headers: { 'content-type': 'image/jpeg' } }) : null;
+  if (res && res.status === 404) return; // face service not updated yet; the next run tries again
+  if (res && !res.ok && res.status !== 415 && res.status !== 413) throw new Error('lqip ' + res.status);
+  // An empty string marks "cannot make one" so the backfill does not retry it forever
+  const v = res?.ok ? okLqip((await res.json()).lqip) : null;
+  await env.DB.prepare('UPDATE photos SET lqip = ? WHERE id = ?').bind(v || '', photoId).run();
 }
 
 /** Compare one face group against existing faces, in pages, re-queueing itself until done. */

@@ -1,8 +1,8 @@
 // App shell cached for instant, low-data repeat opens. API calls always go to the network.
-const SHELL = 'wa-shell-v4';
+const SHELL = 'wa-shell-v5';
 const MEDIA = 'wa-media-v1';
 const THUMBS = 'wa-thumbs-v1';
-const ASSETS = ['/', '/index.html', '/css/app.css', '/js/app.js', '/js/core.js', '/js/i18n.js', '/js/gallery.js', '/js/uploader.js',
+const ASSETS = ['/', '/index.html', '/css/app.css', '/js/app.js', '/js/core.js', '/js/i18n.js', '/js/gallery.js', '/js/progressive.js', '/js/uploader.js',
   '/js/imaging.js', '/js/camera.js', '/js/fx.js', '/art/hero-kashi.webp', '/art/sangam-dawn.webp', '/manifest.webmanifest',
   '/fonts/cormorant-garamond-latin-600-normal.woff2', '/fonts/cormorant-garamond-latin-500-normal.woff2', '/fonts/karla-latin-400-normal.woff2'];
 

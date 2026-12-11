@@ -1,6 +1,7 @@
 """Face service. Reachable only through the Worker's container binding (internet access disabled).
 
 POST /process   raw JPEG body            -> re-encoded renditions + faces (int8 embeddings, crops)
+POST /lqip      raw JPEG body            -> tiny blurred preview (data URI) of an existing rendition
 POST /liveness  {sequence, frames[b64]}  -> pass/fail + face template
 GET  /          health check
 """
@@ -35,6 +36,23 @@ def _jpeg(img: Image.Image, max_edge: int, quality: int) -> tuple[bytes, int, in
     buf = io.BytesIO()
     im.save(buf, 'JPEG', quality=quality, optimize=True, progressive=True)  # no EXIF written
     return buf.getvalue(), im.width, im.height
+
+
+def _lqip(img: Image.Image, max_edge: int = 24) -> str:
+    """A ~24px preview, a few hundred bytes, shown blurred while the real photo loads."""
+    im = img.copy()
+    im.draft('RGB', (max_edge * 4, max_edge * 4))  # cheap JPEG downscale on decode when possible
+    im = im.convert('RGB')
+    im.thumbnail((max_edge, max_edge), Image.LANCZOS)
+    buf = io.BytesIO()
+    try:
+        im.save(buf, 'WEBP', quality=45, method=6)
+        mime = 'image/webp'
+    except Exception:
+        buf = io.BytesIO()
+        im.save(buf, 'JPEG', quality=50, optimize=True)
+        mime = 'image/jpeg'
+    return f'data:{mime};base64,' + _b64(buf.getvalue())
 
 
 def _emb_out(e):
@@ -84,7 +102,7 @@ async def process(request: Request):
         })
     return JSONResponse({
         'w': fw, 'h': fh,
-        'full': _b64(full), 'view': _b64(view), 'thumb': _b64(thumb),
+        'full': _b64(full), 'view': _b64(view), 'thumb': _b64(thumb), 'lqip': _lqip(img),
         'faces': faces,
         'scene': scene_quality(bgr),
         'hash': fingerprint(view),
@@ -111,6 +129,18 @@ async def hash_only(request: Request):
         raise HTTPException(413, 'bad size')
     try:
         return JSONResponse(fingerprint(raw))
+    except Exception:
+        raise HTTPException(415, 'not an image')
+
+
+@app.post('/lqip')
+async def lqip_only(request: Request):
+    """Tiny preview from an existing thumbnail (for photos processed before previews existed)."""
+    raw = await request.body()
+    if not raw or len(raw) > MAX_INPUT:
+        raise HTTPException(413, 'bad size')
+    try:
+        return JSONResponse({'lqip': _lqip(Image.open(io.BytesIO(raw)))})
     except Exception:
         raise HTTPException(415, 'not an image')
 

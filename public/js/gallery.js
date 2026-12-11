@@ -1,5 +1,6 @@
 // Photo grid with endless scroll, and a full-screen viewer with swipe, pinch-zoom, download and share.
-import { h, thumbUrl, viewUrl, dlUrl, toast, api, device, sound, haptic } from './core.js';
+import { h, thumbUrl, dlUrl, toast, api, device, sound, haptic } from './core.js';
+import { plan, LEVEL, urlFor, bestOf, noteLoaded, fetchImage, createQueue, distanceToScreen, scrolling, onScroll } from './progressive.js';
 import { fill } from './core.js';
 import { t } from './i18n.js';
 
@@ -124,11 +125,87 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
     if (hintEl) { hintEl.classList.add('gone'); const el = hintEl; setTimeout(() => el.remove(), 300); hintEl = null; }
   }
 
+  // ---- progressive loading of grid photos ----
+  // Every tile shows its tiny blurred preview (sent with the list, no extra download) at once.
+  // Thumbnails load nearest-to-the-screen first, as far ahead as the connection allows.
+  // On big or sharp screens, a photo that stays in view is swapped for a sharper copy.
+  const queue = createQueue();
+  const offScroll = onScroll(queue.schedule);
+  const near = new IntersectionObserver((es) => {
+    for (const e of es) {
+      const p = e.target._p;
+      if (!p || p._lvl >= LEVEL.thumb) continue;
+      if (e.isIntersecting) queue.add(p._job); else queue.remove(p._job);
+    }
+  }, { rootMargin: '2400px 0px' });
+  const seen = new IntersectionObserver((es) => {
+    for (const e of es) {
+      const p = e.target._p;
+      if (!p) continue;
+      p._visible = e.isIntersecting;
+      if (e.isIntersecting) maybeSharpen(p); else { clearTimeout(p._dwell); if (p._sharp) queue.remove(p._sharp); }
+    }
+  }, { threshold: 0.6 });
+
+  function thumbJob(p) {
+    return {
+      dead: () => !p._el?.isConnected,
+      prio: () => {
+        const d = distanceToScreen(p._el);
+        return d > plan().margin ? Infinity : d;
+      },
+      run: () => new Promise((resolve) => {
+        const img = p._img;
+        const done = () => { img.onload = img.onerror = null; resolve(); };
+        img.onload = () => {
+          img.classList.add('in');
+          if (p._lvl < LEVEL.thumb) p._lvl = LEVEL.thumb;
+          noteLoaded(p.id, 'thumb');
+          near.unobserve(p._el);
+          done();
+          if (p._visible) maybeSharpen(p);
+        };
+        // A failed thumbnail goes back in the queue for a later try
+        img.onerror = () => { done(); setTimeout(() => queue.add(p._job), 4000); };
+        img.src = thumbUrl(p.id);
+      }),
+    };
+  }
+  // Thumbnails are 480px on the long side. A tile wider than the thumbnail's short side (in screen pixels) looks soft.
+  function needsSharper(p) {
+    const short = p.w && p.h ? 480 * Math.min(p.w, p.h) / Math.max(p.w, p.h) : 360;
+    return p._el.clientWidth * (window.devicePixelRatio || 1) > short * 1.15;
+  }
+  function maybeSharpen(p) {
+    const pl = plan();
+    if (!pl.tileDwell || p._lvl !== LEVEL.thumb || p.status !== 'ready' || !needsSharper(p)) return;
+    clearTimeout(p._dwell);
+    p._dwell = setTimeout(() => {
+      if (!p._visible || p._lvl !== LEVEL.thumb) return;
+      if (scrolling()) { maybeSharpen(p); return; }
+      p._sharp = {
+        dead: () => !p._el?.isConnected,
+        prio: () => (p._visible ? 1e6 + distanceToScreen(p._el) : Infinity),
+        run: async () => {
+          const job = fetchImage(urlFor(p.id, 'view'), { priority: 'low' });
+          await job.promise;
+          noteLoaded(p.id, 'view');
+          p._lvl = LEVEL.view;
+          p._img.src = urlFor(p.id, 'view');
+        },
+      };
+      queue.add(p._sharp);
+    }, pl.tileDwell);
+  }
+
   function tile(p, i) {
-    const img = h('img', { src: thumbUrl(p.id), alt: '', loading: 'lazy', decoding: 'async' });
-    img.addEventListener('load', () => img.classList.add('in'), { once: true });
+    const img = h('img', { alt: '', decoding: 'async' });
+    const lq = p.lq ? h('i', { class: 'lq', 'aria-hidden': 'true', style: { backgroundImage: `url("${p.lq}")` } }) : null;
+    p._img = img; p._lvl = p.lq ? LEVEL.lq : -1; p._job = thumbJob(p);
+    const b = bestOf(p.id);
+    if (b && b.level >= LEVEL.thumb) { img.src = b.src; img.classList.add('in'); p._lvl = b.level; }
     let pressTimer = null, longPressed = false;
-    const el = h('button', { class: 'tile' + (p.status !== 'ready' ? ' pending' : ''), 'aria-label': 'Open photo', style: { '--d': `${(i % 15) * 35}ms` },
+    const el = h('button', { class: 'tile' + (p.status !== 'ready' ? ' pending' : '') + (lq ? ' has-lq' : ''), 'aria-label': 'Open photo', style: { '--d': `${(i % 15) * 35}ms` },
       onclick: (e) => {
         if (longPressed) { longPressed = false; return; }
         if (selecting) toggle(e.currentTarget); else openViewer(photos.indexOf(p), e.currentTarget);
@@ -139,8 +216,10 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
       },
       onpointerup: () => clearTimeout(pressTimer), onpointerleave: () => clearTimeout(pressTimer), onpointercancel: () => clearTimeout(pressTimer),
       oncontextmenu: (e) => e.preventDefault(),
-    }, img, h('i', { class: 'pick', 'aria-hidden': 'true' }));
+    }, lq, img, h('i', { class: 'pick', 'aria-hidden': 'true' }));
     el._p = p; p._el = el;
+    if (p._lvl < LEVEL.thumb) near.observe(el);
+    seen.observe(el);
     if (p.highlight) el.append(h('span', { class: 'badge-star', 'aria-hidden': 'true' }));
     return el;
   }
@@ -192,12 +271,15 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
     function render() {
       const p = photos[i];
       zoom = 1; tx = ty = 0; apply();
-      // Show the (already cached) thumbnail at once, then swap in the sharper version when it arrives
+      // Show the sharpest copy already on the phone (or the blurred preview) at once, then keep improving it
       img.classList.add('in');
-      img.src = thumbUrl(p.id);
-      const big = new Image();
-      big.onload = () => { if (photos[i] === p) img.src = big.src; };
-      big.src = viewUrl(p.id);
+      const my = ++token;
+      stopLoads();
+      const b = bestOf(p.id);
+      if (b) show(p, b.src, b.level);
+      else if (p.lq) show(p, p.lq, LEVEL.lq);
+      else show(p, thumbUrl(p.id), LEVEL.thumb);
+      climb(p, my);
       if (first && fromEl && !device.lite) {
         first = false;
         const r = fromEl.getBoundingClientRect();
@@ -224,9 +306,69 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
       );
       if (i > photos.length - 6 && !done) load();
     }
+    // ---- progressive quality in the viewer ----
+    let token = 0, shown = -1, loads = [];
+    const ahead = new Map(); // prefetches of neighbouring photos, kept while they stay neighbours
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    function show(p, src, level) {
+      if (photos[i] !== p) return;
+      img.src = src; shown = level;
+      img.classList.toggle('lq', level === LEVEL.lq);
+    }
+    function stopLoads() { loads.forEach((l) => l.cancel()); loads = []; }
+    async function get(p, size, my, priority) {
+      if ((bestOf(p.id)?.level ?? -1) >= LEVEL[size]) { const b = bestOf(p.id); if (my === token && shown < b.level) show(p, b.src, b.level); return; }
+      const job = fetchImage(urlFor(p.id, size), { priority });
+      loads.push(job);
+      await job.promise;
+      noteLoaded(p.id, size);
+      if (my === token && shown < LEVEL[size]) show(p, urlFor(p.id, size), LEVEL[size]);
+    }
+    // Does this screen show more detail than the 1280px copy has?
+    const screenNeedsFull = () => { const s = stage.getBoundingClientRect(); return Math.max(s.width, s.height) * (window.devicePixelRatio || 1) > 1400; };
+    async function climb(p, my) {
+      if (p.status !== 'ready') return;
+      const pl = plan();
+      try {
+        if ((bestOf(p.id)?.level ?? -1) < LEVEL.thumb) await get(p, 'thumb', my, 'high');
+        if (pl.viewDwell) { await wait(pl.viewDwell); if (my !== token) return; }
+        await get(p, 'view', my, 'high');
+        if (my !== token) return;
+        prefetchAround(my);
+        if (pl.fullDwell && screenNeedsFull()) {
+          await wait(pl.fullDwell);
+          if (my === token) await get(p, 'full', my, 'low');
+        }
+      } catch { /* cancelled by a swipe, or the network dropped: what is on screen stays */ }
+    }
+    function wantFull() {
+      const p = photos[i];
+      if (p?.status === 'ready' && shown < LEVEL.full) get(p, 'full', token, 'high').catch(() => {});
+    }
+    let lastDir = 1;
+    function prefetchAround(my) {
+      const pl = plan();
+      const want = new Map();
+      for (let k = 1; k <= pl.ahead; k++) {
+        for (const d of [lastDir * k, -lastDir * k]) {
+          const q = photos[i + d];
+          // behind the direction of travel only the nearest one, and only as a thumbnail
+          const size = d === lastDir * k ? pl.aheadSize : 'thumb';
+          if (q && q.status === 'ready' && (d === lastDir * k || k === 1)) want.set(q.id + size, { q, size });
+        }
+      }
+      for (const [k, l] of ahead) if (!want.has(k)) { l.cancel(); ahead.delete(k); }
+      for (const [k, { q, size }] of want) {
+        if (ahead.has(k) || (bestOf(q.id)?.level ?? -1) >= LEVEL[size]) continue;
+        const l = fetchImage(urlFor(q.id, size), { priority: 'low' });
+        ahead.set(k, l);
+        l.promise.then(() => noteLoaded(q.id, size), () => {}).finally(() => { if (my === token) ahead.delete(k); });
+      }
+    }
     function refreshTile() { render(); }
-    function go(d) { const j = i + d; if (j >= 0 && j < photos.length) { i = j; render(); } }
+    function go(d) { const j = i + d; if (j >= 0 && j < photos.length) { i = j; lastDir = d > 0 ? 1 : -1; render(); } }
     function close(fromPop) {
+      token++; stopLoads(); ahead.forEach((l) => l.cancel()); ahead.clear();
       window.removeEventListener('popstate', onPop);
       wrap.remove(); document.body.classList.remove('noscroll');
       document.removeEventListener('keydown', onKey);
@@ -258,13 +400,14 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
         const [a, b] = e.touches; pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: zoom };
       } else {
         const tt = e.touches[0]; start = { x: tt.clientX, y: tt.clientY, tx, ty, time: Date.now() };
-        if (Date.now() - lastTap < 280) { zoom = zoom > 1 ? 1 : 2.5; tx = ty = 0; apply(); }
+        if (Date.now() - lastTap < 280) { zoom = zoom > 1 ? 1 : 2.5; tx = ty = 0; apply(); if (zoom > 1) wantFull(); }
         lastTap = Date.now();
       }
     }, { passive: true });
     stage.addEventListener('touchmove', (e) => {
       if (pinch && e.touches.length === 2) {
         const [a, b] = e.touches; zoom = Math.max(1, Math.min(4, pinch.z * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch.d)); apply();
+        if (zoom > 1.3) wantFull();
       } else if (start && zoom > 1) {
         const tt = e.touches[0]; tx = start.tx + tt.clientX - start.x; ty = start.ty + tt.clientY - start.y; apply();
       }
