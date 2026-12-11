@@ -524,7 +524,7 @@ function openUpload() {
   const c = state.config;
   const cam = h('input', { type: 'file', accept: 'image/*', capture: 'environment', class: 'visually-hidden' });
   const pick = h('input', { type: 'file', accept: 'image/*', multiple: true, class: 'visually-hidden' });
-  const evSel = h('select', { class: 'field' }, h('option', { value: 'auto' }, t('auto_event')), c.events.map((e) => h('option', { value: e.id }, `${e.name} · ${e.when}`)));
+  const evSel = h('select', { class: 'field' }, h('option', { value: 'auto' }, t('auto_event')), c.events.map((e) => h('option', { value: e.id }, `${e.name} · ${(e.bySide && e.bySide[state.me.user.side]?.when) || e.when}`)));
   const sideSel = h('select', { class: 'field' }, ['groom', 'bride', 'joint'].map((s) => h('option', { value: s, selected: s === state.me.user.side }, `${c.sides[s].label} · ${c.sides[s].place}`)));
   const wifi = h('input', { type: 'checkbox', checked: uploader.prefs.wifiOnly, onchange: (e) => { uploader.prefs.wifiOnly = e.target.checked; } });
   const better = h('input', { type: 'checkbox', checked: uploader.prefs.betterLater, onchange: (e) => { uploader.prefs.betterLater = e.target.checked; } });

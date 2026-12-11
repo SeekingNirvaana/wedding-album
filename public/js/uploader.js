@@ -169,9 +169,14 @@ function xhrUpload(url, blob, method, onProgress) {
   });
 }
 
-function eventFor(config, ts) {
+// Same rule as eventForTime in src/config.js: a side's own window wins, else the event's default one
+function eventFor(config, ts, side) {
   if (!ts) return null;
-  for (const e of config.events) if (e.from && e.to && ts >= Date.parse(e.from) && ts < Date.parse(e.to)) return e;
+  for (const e of config.events) {
+    const own = (e.bySide && e.bySide[side]) || {};
+    const from = own.from || e.from, to = own.to || e.to;
+    if (from && to && ts >= Date.parse(from) && ts < Date.parse(to)) return e;
+  }
   return null;
 }
 
@@ -192,7 +197,9 @@ async function processItem(it) {
   catch { throw Object.assign(new Error('This photo could not be read. It may be damaged or in an unusual format.'), { status: 422 }); }
   let event = it.meta.event, side = it.meta.side;
   if (!event || event === 'auto') {
-    const ev = eventFor(config, prep.takenAt);
+    // A "Together" upload during a side's event goes to the uploader's own side, so use that side's times
+    const lookupSide = side === 'groom' || side === 'bride' ? side : it.meta.mySide;
+    const ev = eventFor(config, prep.takenAt, lookupSide);
     event = ev ? ev.id : 'other';
   }
   const ev = config.events.find((e) => e.id === event) || config.events[config.events.length - 1];

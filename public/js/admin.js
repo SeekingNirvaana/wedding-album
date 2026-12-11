@@ -104,7 +104,33 @@ async function Overview() {
       stat('Duplicates removed', o.duplicatesRemoved, 'automatic'),
       stat('Open flags', o.openFlags)),
     health(o.health),
+    resortCard(),
     form);
+}
+
+// Re-sort Mehendi / Haldi by when each photo was taken, with each side's own times. Preview first, then apply.
+function resortCard() {
+  const name = (id) => (config.events.find((e) => e.id === id) || config.otherEvent || {}).name || id;
+  const sideName = (s) => config.sides[s]?.label || s;
+  const out = h('div');
+  const run = async (apply) => {
+    fill(out, h('p', { class: 'muted' }, apply ? 'Moving photos…' : 'Checking…'));
+    let r;
+    try { r = await api('/api/admin/resort', { method: 'POST', body: { apply } }); } catch (e) { fill(out, h('p', { class: 'err' }, e.message)); return; }
+    const rows = r.summary.map((m) => h('div', { class: 'hrow' }, h('b', {}, String(m.n)), h('span', {}, `${sideName(m.side)}: ${name(m.from)} → ${name(m.to)}`)));
+    const hours = h('details', {}, h('summary', {}, 'Photos per hour (India time)'),
+      ...r.hours.map((x) => h('div', { class: 'small' }, `${sideName(x.side)} · ${x.hour} · ${name(x.event)} · ${x.n}`)));
+    fill(out,
+      h('p', {}, apply ? `Moved ${r.moved} photos.` : r.moved ? `${r.moved} of ${r.checked} photos would move:` : `All ${r.checked} photos are already in the right event.`),
+      ...(apply ? [] : rows),
+      !apply && r.moved ? h('button', { class: 'btn primary wide', onclick: () => run(true) }, `Move ${r.moved} photos`) : null,
+      hours);
+  };
+  return h('div', { class: 'card' },
+    h('h3', {}, 'Sort Mehendi and Haldi by time'),
+    h('p', { class: 'muted small' }, 'Uses when each photo was taken and each side’s own event times. Shows what would move before anything changes.'),
+    out,
+    h('button', { class: 'btn small', onclick: () => run(false) }, 'Check'));
 }
 
 // Sign-in health: where people get stuck, in plain numbers
