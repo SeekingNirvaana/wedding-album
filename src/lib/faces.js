@@ -2,6 +2,7 @@ import { storeAndDedupe } from './dedup.js';
 import { getRandom } from '@cloudflare/containers';
 import { HttpError, b64ToBytes, bytesToB64, now } from './util.js';
 import { getSettings, bumpTemplatesVersion } from './store.js';
+import { groupFaces } from './people.js';
 
 // ---------------- face service transport ----------------
 export async function callFace(env, path, init) {
@@ -125,13 +126,17 @@ export async function processPhoto(env, photoId, upgrade = false) {
   const settings = await getSettings(env);
   const groups = await activeGroups(env);
   const stmts = [];
+  const added = [];
   for (const f of out.faces) {
     const row = await env.DB.prepare('INSERT INTO faces (photo_id, x, y, w, h, score, quality, q, s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
       .bind(photoId, f.box[0], f.box[1], f.box[2], f.box[3], f.score, f.quality, f.emb.q, f.emb.s).first();
     if (f.crop) await env.PHOTOS.put(`crop/${row.id}.jpg`, b64ToBytes(f.crop), { httpMetadata: { contentType: 'image/jpeg' } });
     const outcomes = decideFace(settings, groups, decodeEmb(f.emb.q, f.emb.s), f.quality);
     stmts.push(...outcomeStatements(env, outcomes, row.id, photoId));
+    added.push({ id: row.id, photo_id: photoId, quality: f.quality, q: f.emb.q, s: f.emb.s });
   }
+  // Group the faces with similar faces in other photos (admin face filters); never blocks the photo going live
+  try { stmts.push(...(await groupFaces(env, added))); } catch (e) { console.error('face grouping', e); }
   stmts.push(env.DB.prepare("UPDATE photos SET status = 'ready', w = ?, h = ?, face_count = ?, bytes = ?, sharp = ?, exposure = ?, lqip = ? WHERE id = ?")
     .bind(out.w, out.h, out.faces.length, Math.floor(out.full.length * 0.75), out.scene?.sharp ?? null, out.scene?.exposure ?? null, okLqip(out.lqip), photoId));
   await env.DB.batch(stmts);

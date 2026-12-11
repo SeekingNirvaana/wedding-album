@@ -5,6 +5,7 @@ import { phoneHmac, ACCESS } from './auth.js';
 import { normalizeIndianMobile } from './otp.js';
 import { eventForTime } from '../config.js';
 import { callFace, activeGroups, decodeEmb, groupScore, addTemplates } from './faces.js';
+import { handleFacePeople } from './people.js';
 
 const SETTING_RULES = {
   signup_cap: (v) => Number.isInteger(+v) && +v >= 10 && +v <= 1000,
@@ -102,6 +103,12 @@ export async function handleAdmin(request, env, session, url, ctx) {
   }
 
   if (path === '/people' && method === 'POST') return addPeople(request, env, admin);
+  if (path === '/people-faces' || path.startsWith('/people-faces/')) return handleFacePeople(request, env, admin, path.slice('/people-faces'.length), url);
+  if (path === '/uploaders' && method === 'GET') {
+    const { results } = await env.DB.prepare(
+      'SELECT u.id, u.name, u.phone_last4, COUNT(*) AS n FROM photos p JOIN users u ON u.id = p.uploader_id GROUP BY u.id ORDER BY n DESC LIMIT 500').all();
+    return json({ uploaders: results });
+  }
   if (path === '/faces/preview' && method === 'POST') return facePreview(request, env);
   if (path === '/faces' && method === 'POST') return faceFromPhoto(request, env, admin);
 
