@@ -4,7 +4,7 @@
 // An event can set different windows per side under `bySide` (the groom's and bride's families
 // held Mehendi and Haldi on different schedules). A side without its own entry uses from/to.
 
-// The day the groom's side held Haldi (morning to 5:30 PM) and then Mehendi. TO CONFIRM WITH ANOOP.
+// The day the groom's side held Haldi (morning to 5:30 PM) and then Mehendi (confirmed by Anoop).
 const GROOM_DAY = '2026-11-25';
 const plusDay = (d) => new Date(Date.parse(d + 'T00:00:00Z') + 86400_000).toISOString().slice(0, 10);
 const dayLabel = (d) => new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }).replace(/,? /, ', ');
