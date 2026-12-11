@@ -17,7 +17,7 @@
     "OTP_PROVIDER": "firebase",
     "TURNSTILE_SITE_KEY": "0x4AAAAAAF_kbl1ZY8glVk1_",
     "FIREBASE_PROJECT_ID": "anoopsanghmitra",
-    "FIREBASE_API_KEY": "",
+    "FIREBASE_API_KEY": "AIzaSyACNWITki-3FqZNQ7dV8BEpKl9OGkIAV7c",
     "FACE_INSTANCES": "3"
   },
   "d1_databases": [
