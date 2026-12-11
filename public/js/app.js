@@ -105,7 +105,7 @@ function openSignIn() {
         if (tsError) throw new Error(t('check_failed') + ' (' + tsError + ')');
         send.textContent = t('checking');
         if (window.turnstile && ts.dataset.wid) { try { window.turnstile.execute(ts.dataset.wid); } catch {} }
-        token = await waitForToken(12000);
+        token = await waitForToken(25000); // phones on mobile data can take a while
         send.textContent = t('send_code');
         if (!token) throw new Error(tsError ? t('check_failed') + ' (' + tsError + ')' : t('check_slow'));
       }
@@ -137,7 +137,8 @@ function openSignIn() {
   }
 }
 
-function otpStep(s, res, phoneVal, nameVal, side) {
+/** verify(code) does the check; the default asks our server (SMS codes). Firebase passes its own. */
+function otpStep(s, res, phoneVal, nameVal, side, verify = null) {
   const code = h('input', { class: 'field otp', inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 6, pattern: '[0-9]*', placeholder: '••••••' });
   const err = h('p', { class: 'err', role: 'alert' });
   const resend = h('button', { type: 'button', class: 'link-btn', disabled: true });
@@ -154,7 +155,8 @@ function otpStep(s, res, phoneVal, nameVal, side) {
   const form = h('form', { class: 'signin', onsubmit: async (e) => {
     e.preventDefault(); err.textContent = ''; btn.disabled = true;
     try {
-      await api('/api/auth/verify', { method: 'POST', body: { requestId: res.requestId, code: code.value, name: nameVal, side, consent: true } });
+      if (verify) await verify(code.value);
+      else await api('/api/auth/verify', { method: 'POST', body: { requestId: res.requestId, code: code.value, name: nameVal, side, consent: true } });
       clearInterval(tick); clearTimeout(helpTimer); haptic([10, 40, 10]); sound.play('bell');
       const r = btn.getBoundingClientRect(); burst({ x: r.left + r.width / 2, y: r.top, n: 20 });
       setTimeout(async () => { s.close(); await refreshMe({ justSignedIn: true }); }, 650);
@@ -192,19 +194,19 @@ async function firebaseFlow(s, phoneVal, nameVal, side) {
   document.body.append(holder);
   const verifier = new auth.RecaptchaVerifier(a, holder, { size: 'invisible' });
   const confirmation = await auth.signInWithPhoneNumber(a, '+91' + phoneVal.replace(/\D/g, '').slice(-10), verifier);
-  otpStep(s, { requestId: null, resendAfter: 60 }, phoneVal, nameVal, side);
-  const form = s.panel.querySelector('form');
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const err = form.querySelector('.err'); err.textContent = '';
-    try {
-      const cred = await confirmation.confirm(form.querySelector('.otp').value);
-      const idToken = await cred.user.getIdToken();
-      await api('/api/auth/firebase', { method: 'POST', body: { idToken, name: nameVal, side, consent: true } });
-      await auth.signOut(a);
-      s.close(); await refreshMe({ justSignedIn: true });
-    } catch (e2) { err.textContent = e2.message || 'Wrong code'; }
-  };
+  // One submit handler only: a second one used to also ask the SMS server, which answered "code has expired"
+  otpStep(s, { requestId: null, resendAfter: 60 }, phoneVal, nameVal, side, async (value) => {
+    let cred;
+    try { cred = await confirmation.confirm(value); } catch (e) {
+      const c = String(e?.code || '');
+      const err = new Error(c.includes('code-expired') || c.includes('session-expired') ? t('fb_code_expired') : c.includes('invalid-verification-code') ? t('fb_wrong_code') : t('fb_failed'));
+      if (c.includes('expired')) err.data = { code: 'expired' };
+      throw err;
+    }
+    const idToken = await cred.user.getIdToken();
+    await api('/api/auth/firebase', { method: 'POST', body: { idToken, name: nameVal, side, consent: true } });
+    await auth.signOut(a).catch(() => {});
+  });
 }
 
 // ---------------- face setup ----------------
