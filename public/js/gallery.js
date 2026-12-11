@@ -256,10 +256,11 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
     sound.play('tap'); haptic(6);
     const img = h('img', { class: 'v-img', alt: '' });
     const counter = h('span', { class: 'v-count' });
+    const zoomBtn = h('button', { class: 'icon-btn v-zoom', 'aria-label': 'Zoom in' }, '+');
     const stage = h('div', { class: 'v-stage' }, img);
     const actions = h('div', { class: 'v-actions' });
     const wrap = h('div', { class: 'viewer', role: 'dialog', 'aria-modal': 'true' },
-      h('div', { class: 'v-top' }, h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: close }, '✕'), counter),
+      h('div', { class: 'v-top' }, h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: close }, '✕'), h('div', { class: 'v-right' }, zoomBtn, counter)),
       stage, actions);
     document.body.append(wrap);
     document.body.classList.add('noscroll');
@@ -372,6 +373,7 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
       window.removeEventListener('popstate', onPop);
       wrap.remove(); document.body.classList.remove('noscroll');
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointermove', onMove); window.removeEventListener('pointerup', onUp); window.removeEventListener('resize', onResize);
       if (!fromPop) history.back();
     }
     async function share(p) {
@@ -392,35 +394,114 @@ export function createGallery({ mount, fetchPage, empty, canDelete, onDeleted, e
       } catch (e) { toast(e.message); }
     }
 
-    // gestures: swipe to navigate, pinch / double-tap to zoom, drag when zoomed
+    // gestures: swipe to navigate, pinch / double-tap to zoom, drag when zoomed.
+    // On a computer: scroll wheel or click to zoom at the pointer, drag to move around, + / - / 0 keys.
     let zoom = 1, tx = 0, ty = 0, start = null, pinch = null, lastTap = 0;
-    const apply = () => { img.style.transform = `translate(${tx}px, ${ty}px) scale(${zoom})`; };
+    const MAXZ = 5;
+    // the photo's on-screen size at zoom 1 (object-fit: contain inside the stage)
+    function fitted() {
+      const s = stage.getBoundingClientRect();
+      const nw = img.naturalWidth, nh = img.naturalHeight;
+      if (!nw || !nh) return { s, w: s.width, h: s.height };
+      const k = Math.min(s.width / nw, s.height / nh);
+      return { s, w: nw * k, h: nh * k };
+    }
+    // keep the photo covering the screen while zoomed: no panning off into empty space
+    function clamp() {
+      const { s, w, h } = fitted();
+      const mx = Math.max(0, (w * zoom - s.width) / 2), my = Math.max(0, (h * zoom - s.height) / 2);
+      tx = Math.max(-mx, Math.min(mx, tx)); ty = Math.max(-my, Math.min(my, ty));
+    }
+    const apply = () => {
+      clamp();
+      img.style.transform = `translate(${tx}px, ${ty}px) scale(${zoom})`;
+      stage.classList.toggle('zoomed', zoom > 1);
+      zoomBtn.textContent = zoom > 1 ? '−' : '+';
+      zoomBtn.setAttribute('aria-label', zoom > 1 ? 'Zoom out' : 'Zoom in');
+    };
+    // zoom to z keeping the point under (cx, cy) (screen coordinates) in place
+    function zoomAt(z, cx, cy) {
+      z = Math.max(1, Math.min(MAXZ, z));
+      const s = stage.getBoundingClientRect();
+      const px = cx - (s.left + s.width / 2), py = cy - (s.top + s.height / 2);
+      tx = px - (z * (px - tx)) / zoom; ty = py - (z * (py - ty)) / zoom;
+      zoom = z; if (zoom === 1) tx = ty = 0;
+      apply();
+      if (zoom > 1.3) wantFull();
+    }
+    function zoomCentre(z) { const s = stage.getBoundingClientRect(); zoomAt(z, s.left + s.width / 2, s.top + s.height / 2); }
+    zoomBtn.onclick = () => zoomCentre(zoom > 1 ? 1 : 2.5);
     stage.addEventListener('touchstart', (e) => {
       if (e.touches.length === 2) {
-        const [a, b] = e.touches; pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: zoom };
+        const [a, b] = e.touches;
+        pinch = { d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), z: zoom, x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2, tx, ty };
+        start = null;
       } else {
         const tt = e.touches[0]; start = { x: tt.clientX, y: tt.clientY, tx, ty, time: Date.now() };
-        if (Date.now() - lastTap < 280) { zoom = zoom > 1 ? 1 : 2.5; tx = ty = 0; apply(); if (zoom > 1) wantFull(); }
+        if (Date.now() - lastTap < 280) { zoomAt(zoom > 1 ? 1 : 2.5, tt.clientX, tt.clientY); lastTap = 0; start = null; return; }
         lastTap = Date.now();
       }
     }, { passive: true });
     stage.addEventListener('touchmove', (e) => {
       if (pinch && e.touches.length === 2) {
-        const [a, b] = e.touches; zoom = Math.max(1, Math.min(4, pinch.z * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch.d)); apply();
-        if (zoom > 1.3) wantFull();
+        const [a, b] = e.touches;
+        const z = pinch.z * Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch.d;
+        // zoom around where the fingers started, and follow the fingers as they move
+        zoom = pinch.z; tx = pinch.tx + (a.clientX + b.clientX) / 2 - pinch.x; ty = pinch.ty + (a.clientY + b.clientY) / 2 - pinch.y;
+        zoomAt(z, pinch.x, pinch.y);
       } else if (start && zoom > 1) {
         const tt = e.touches[0]; tx = start.tx + tt.clientX - start.x; ty = start.ty + tt.clientY - start.y; apply();
       }
     }, { passive: true });
     stage.addEventListener('touchend', (e) => {
-      if (pinch) { pinch = null; if (zoom < 1.05) { zoom = 1; tx = ty = 0; apply(); } return; }
+      if (pinch) { if (e.touches.length) return; pinch = null; if (zoom < 1.05) { zoom = 1; tx = ty = 0; apply(); } return; }
       if (!start || zoom > 1) { start = null; return; }
       const tt = e.changedTouches[0]; const dx = tt.clientX - start.x, dy = tt.clientY - start.y;
       if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.4) go(dx < 0 ? 1 : -1);
       else if (dy > 110 && Math.abs(dy) > Math.abs(dx) * 1.4) close();
       start = null;
     });
-    const onKey = (e) => { if (e.key === 'ArrowRight') go(1); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'Escape') close(); };
+    // mouse / trackpad
+    stage.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      // wheel / trackpad pinch zooms at the pointer; once zoomed, a two-finger trackpad swipe sideways pans
+      if (zoom > 1 && !e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY)) { tx -= e.deltaX; apply(); return; }
+      const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+      zoomAt(zoom * Math.exp(-e.deltaY * unit * (e.ctrlKey ? 0.01 : 0.0025)), e.clientX, e.clientY);
+    }, { passive: false });
+    let drag = null;
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
+      e.preventDefault();
+      drag = { x: e.clientX, y: e.clientY, tx, ty, moved: false };
+    });
+    const onMove = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+      if (zoom > 1 && drag.moved) { tx = drag.tx + dx; ty = drag.ty + dy; stage.classList.add('dragging'); apply(); }
+    };
+    const onUp = (e) => {
+      if (!drag) return;
+      const d = drag; drag = null; stage.classList.remove('dragging');
+      if (d.moved) {
+        // not zoomed: a sideways drag flips photos, like a swipe on a phone
+        const dx = e.clientX - d.x, dy = e.clientY - d.y;
+        if (zoom === 1 && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) go(dx < 0 ? 1 : -1);
+        return;
+      }
+      zoomAt(zoom > 1 ? 1 : 2.5, e.clientX, e.clientY);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    const onResize = () => apply();
+    window.addEventListener('resize', onResize);
+    const onKey = (e) => {
+      if (e.key === 'ArrowRight') go(1); else if (e.key === 'ArrowLeft') go(-1); else if (e.key === 'Escape') close();
+      else if (e.key === '+' || e.key === '=') zoomCentre(zoom * 1.5);
+      else if (e.key === '-' || e.key === '_') zoomCentre(zoom / 1.5);
+      else if (e.key === '0') zoomCentre(1);
+    };
     document.addEventListener('keydown', onKey);
     render();
   }
