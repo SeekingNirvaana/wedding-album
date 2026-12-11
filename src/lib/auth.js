@@ -4,7 +4,8 @@ import { getSettings, hit, limitOrThrow, audit, peek, flag } from './store.js';
 import { mcSend, mcVerify, verifyFirebaseIdToken, normalizeIndianMobile } from './otp.js';
 
 const COOKIE = 'wa_session';
-const SESSION_DAYS = 45;
+const SESSION_DAYS = 45; // minimum; sign-ins also last until the face-data deletion date and renew on each visit
+const DAY_MS = 86400_000;
 const ADMIN_ELEVATION_MS = 12 * 3600_000;
 
 const isDev = (env) => env.ENVIRONMENT === 'development';
@@ -32,6 +33,7 @@ export async function getSession(request, env) {
     `SELECT s.token_hash, s.elevated_until, s.expires_at, u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`
   ).bind(th).first();
   if (!row || row.expires_at < now() || row.status !== 'active') return null;
+  const token = m[1];
   if (!row.last_seen || now() - row.last_seen > 3600_000) {
     await env.DB.prepare('UPDATE users SET last_seen = ? WHERE id = ?').bind(now(), row.id).run();
   }
@@ -40,6 +42,8 @@ export async function getSession(request, env) {
   const access = row.role === 'admin' ? 'inner' : ACCESS.includes(row.access) ? row.access : 'guest';
   return {
     tokenHash: th,
+    token,
+    expiresAt: row.expires_at,
     user: { id: row.id, name: row.name, side: row.side, role: row.role, enrolled: !!row.enrolled, phoneLast4: row.phone_last4,
       livenessMode: row.liveness_mode, enrollLockedUntil: row.enroll_locked_until },
     access,
@@ -61,11 +65,35 @@ export async function requireAdmin(request, env) {
   return s;
 }
 
+/** When a sign-in made now should end: the face-data deletion date (Admin → Overview), or 45 days, whichever is later. */
+async function sessionExpiry(env) {
+  const t = now();
+  const ret = (await getSettings(env)).retention_date;
+  const retAt = ret ? Date.parse(ret + 'T00:00:00+05:30') : NaN;
+  return Math.max(t + SESSION_DAYS * DAY_MS, Number.isFinite(retAt) ? retAt : 0);
+}
+
+function cookieFor(token, expiresAt) {
+  return cookieHeader(token, Math.max(0, Math.floor((expiresAt - now()) / 1000)));
+}
+
 async function createSession(env, userId) {
   const token = randomToken(32);
+  const expiresAt = await sessionExpiry(env);
   await env.DB.prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)')
-    .bind(await sha256hex(token), userId, now(), now() + SESSION_DAYS * 86400_000).run();
-  return cookieHeader(token, SESSION_DAYS * 86400);
+    .bind(await sha256hex(token), userId, now(), expiresAt).run();
+  return cookieFor(token, expiresAt);
+}
+
+/**
+ * Push an existing sign-in forward so guests who keep using the album never need a new code.
+ * Returns a Set-Cookie header when the sign-in was extended (at most about once a day), otherwise null.
+ */
+export async function renewSession(env, session) {
+  const target = await sessionExpiry(env);
+  if (!session?.token || target - session.expiresAt < DAY_MS) return null;
+  await env.DB.prepare('UPDATE sessions SET expires_at = ? WHERE token_hash = ?').bind(target, session.tokenHash).run();
+  return cookieFor(session.token, target);
 }
 
 // ---------------- turnstile ----------------
