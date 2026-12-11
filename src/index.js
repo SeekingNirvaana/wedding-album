@@ -2,7 +2,7 @@ import { Container } from '@cloudflare/containers';
 import { CONFIG, allEvents } from './config.js';
 import { HttpError, json, readJson, now, cleanName, ID_RE, SECURITY_HEADERS } from './lib/util.js';
 import { getSettings } from './lib/store.js';
-import { getSession, requireSession, startOtp, verifyOtp, firebaseSignIn, logout, adminUnlock } from './lib/auth.js';
+import { getSession, requireSession, renewSession, startOtp, verifyOtp, firebaseSignIn, logout, adminUnlock } from './lib/auth.js';
 import { createChallenge, submitChallenge, listFamily, removeFamily } from './lib/enroll.js';
 import { upload, upgrade, list, counts, remove, listCandidates, answerCandidate, serveImage, engage, zipDownload, bulk } from './lib/photos.js';
 import { handleAdmin, handleMod, deleteUser, CATEGORIES } from './lib/admin.js';
@@ -43,6 +43,7 @@ async function api(request, env, url, ctx) {
 
   if (path === '/api/me' && method === 'GET') {
     const settings = await getSettings(env);
+    const renewed = await renewSession(env, session);
     const [family, pending] = await Promise.all([
       listFamily(env, u.id),
       env.DB.prepare("SELECT COUNT(*) AS n FROM candidates WHERE user_id = ? AND status = 'pending'").bind(u.id).first(),
@@ -54,7 +55,7 @@ async function api(request, env, url, ctx) {
       family, familyMax: Number(settings.family_max), pendingConfirmations: pending.n,
       uploadsOpen: settings.uploads_open === '1',
       enrollLockedUntil: u.enrollLockedUntil > now() ? u.enrollLockedUntil : 0,
-    });
+    }, 200, renewed ? { 'set-cookie': renewed } : {});
   }
   if (path === '/api/me' && method === 'PATCH') {
     const body = await readJson(request);
