@@ -403,12 +403,15 @@ async function renderYou() {
     me.family.filter((f) => f.status === 'active').map((f) => h('button', { class: 'person', 'data-scope': 'group:' + f.id, onclick: () => setScope('group:' + f.id) }, h('span', { class: 'p-dot' }, (f.label || 'F')[0]), f.label)));
   const confirmBar = me.pendingConfirmations ? h('button', { class: 'confirm-bar', onclick: openConfirm },
     h('span', { class: 'pulse', 'aria-hidden': 'true' }), `${me.pendingConfirmations} ${t('might_be_you')}`, h('b', {}, t('check_now'))) : null;
+  // Photos the couple shared with this guest live under Highlights → Shared with you
+  const sharedBar = me.shared && me.access !== 'inner' && me.access !== 'helper' ? h('button', { class: 'confirm-bar', onclick: () => { state.listStart = 'shared'; switchTab('highlights'); } },
+    t('shared_more'), h('b', {}, t('see_them'))) : null;
   const gal = h('div');
   state.scope = 'me';
   const g = () => createGallery({ mount: gal, fetchPage: pager(state.scope), empty: () => emptyState(t('none_yet')), canDelete: (p) => p.mine || state.me.isAdmin, extraActions: modActions, mod: state.me.canModerate });
   let gallery;
   function setScope(s) { state.scope = s; people.querySelectorAll('.person').forEach((b) => b.classList.toggle('on', b.dataset.scope === s)); gallery = g(); }
-  fill(content, head, me.family.length ? people : null, confirmBar, filters(() => (gallery = g())), gal);
+  fill(content, head, me.family.length ? people : null, confirmBar, sharedBar, filters(() => (gallery = g())), gal);
   gallery = g();
   try {
     const { counts } = await api('/api/counts?scope=me');
@@ -450,12 +453,17 @@ function emptyState(text) {
 function renderListTab(scope, title) {
   const gal = h('div');
   let gallery;
-  // Family / inner circle / helpers can switch between Highlights and everything they are allowed to see
+  // Family / inner circle / helpers can switch between Highlights and everything they are allowed to see,
+  // and anyone the couple shared extra photos with gets a "Shared with you" view
   const wide = state.me.access && state.me.access !== 'guest';
-  let cur = scope;
+  let cur = state.listStart || scope;
+  state.listStart = null;
   const g = () => createGallery({ mount: gal, fetchPage: pager(cur), empty: () => emptyState(t('none_yet')), canDelete: (p) => p.mine || state.me.isAdmin, extraActions: modActions, mod: state.me.canModerate });
-  const tabs = wide ? h('div', { class: 'scope-toggle' },
-    [['highlights', t('highlights')], ['all', state.me.access === 'family' ? t('your_side_all') : t('all_photos')]].map(([k, label]) =>
+  const segs = [['highlights', t('highlights')]];
+  if (wide) segs.push(['all', state.me.access === 'family' ? t('your_side_all') : t('all_photos')]);
+  if (state.me.shared && state.me.access !== 'inner' && state.me.access !== 'helper') segs.push(['shared', t('shared_with_you')]);
+  const tabs = segs.length > 1 ? h('div', { class: 'scope-toggle' },
+    segs.map(([k, label]) =>
       h('button', { class: 'seg' + (k === cur ? ' on' : ''), 'data-k': k, onclick: (e) => {
         cur = k; e.currentTarget.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.toggle('on', b.dataset.k === k)); sound.play('tap'); gallery = g();
       } }, label))) : null;

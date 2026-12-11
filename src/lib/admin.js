@@ -6,6 +6,7 @@ import { normalizeIndianMobile } from './otp.js';
 import { eventForTime } from '../config.js';
 import { callFace, activeGroups, decodeEmb, groupScore, addTemplates } from './faces.js';
 import { handleFacePeople } from './people.js';
+import { handleShares, forgetUserStmts } from './shares.js';
 
 const SETTING_RULES = {
   signup_cap: (v) => Number.isInteger(+v) && +v >= 10 && +v <= 1000,
@@ -103,6 +104,7 @@ export async function handleAdmin(request, env, session, url, ctx) {
   }
 
   if (path === '/people' && method === 'POST') return addPeople(request, env, admin);
+  if (path === '/shares' || path.startsWith('/shares/')) return handleShares(request, env, admin, path.slice('/shares'.length), url);
   if (path === '/people-faces' || path.startsWith('/people-faces/')) return handleFacePeople(request, env, admin, path.slice('/people-faces'.length), url);
   if (path === '/uploaders' && method === 'GET') {
     const { results } = await env.DB.prepare(
@@ -266,6 +268,7 @@ export async function deleteUser(env, userId, deleteUploads) {
     env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(userId),
     env.DB.prepare('DELETE FROM challenges WHERE user_id = ?').bind(userId),
     env.DB.prepare('DELETE FROM users WHERE id = ?').bind(userId),
+    ...forgetUserStmts(env, userId),
   ]);
 }
 

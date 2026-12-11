@@ -5,6 +5,7 @@ import { decodeEmb, addTemplates } from './faces.js';
 import { zipStream } from './zip.js';
 import { refreshAutoLinks, KNOWN_SQL } from './people.js';
 import { audit } from './store.js';
+import { SHARED_SQL, sharedWith, forgetPhotoStmt } from './shares.js';
 
 const MAX_UPLOAD = 12 * 1024 * 1024;
 const isJpeg = (u8) => u8.length > 3 && u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff;
@@ -16,11 +17,13 @@ function validEventSide(event, side) {
 }
 
 // ---------------- visibility (the single source of truth) ----------------
-// Everyone: their uploads, photos they are recognised in, and Highlights.
+// Everyone: their uploads, photos they are recognised in, Highlights, and anything an admin shared with them
+// (Admin → Sharing: someone's photos, a face group, an event, or picked photos).
 // Access levels set by the couple widen that:
 //   family → also every photo from their own side's events, plus joint events (Shaadi, Vidai)
 //   inner / helper (and admins) → every photo
-const BASE = `(p.uploader_id = ?1 OR (p.highlight = 1 AND p.status = 'ready') OR EXISTS (SELECT 1 FROM access a WHERE a.user_id = ?1 AND a.photo_id = p.id))`;
+const BASE = `(p.uploader_id = ?1 OR (p.highlight = 1 AND p.status = 'ready') OR EXISTS (SELECT 1 FROM access a WHERE a.user_id = ?1 AND a.photo_id = p.id)
+  OR (p.status = 'ready' AND ${SHARED_SQL}))`;
 const SIDES = new Set(['groom', 'bride']);
 
 /** SQL fragment for photos this session may see. Uses ?1 = viewer id. Only fixed, validated values are inlined. */
@@ -43,7 +46,8 @@ export async function canSee(env, session, photoId) {
   if (session.access === 'inner' || session.access === 'helper') return p;
   if (session.access === 'family' && (p.side === 'joint' || p.side === session.user.side)) return p;
   const a = await env.DB.prepare('SELECT 1 FROM access WHERE user_id = ? AND photo_id = ?').bind(session.user.id, photoId).first();
-  return a ? p : null;
+  if (a) return p;
+  return (await sharedWith(env, session.user.id, photoId)) ? p : null;
 }
 
 function photoOut(r, session) {
@@ -119,6 +123,7 @@ export async function list(request, env, session) {
   // "Mine" includes photos merged from a duplicate this person also uploaded
   if (scope === 'mine') where.push(`(p.uploader_id = ?1 OR EXISTS (SELECT 1 FROM access u WHERE u.user_id = ?1 AND u.photo_id = p.id AND u.reason = 'upload'))`);
   else if (scope === 'highlights') where.push("p.highlight = 1 AND p.status = 'ready'");
+  else if (scope === 'shared') where.push(SHARED_SQL);
   else if (scope === 'me' || scope.startsWith('group:')) {
     const groupId = scope === 'me' ? null : scope.slice(6);
     if (groupId && !ID_RE.test(groupId)) throw new HttpError(400, 'Bad scope');
@@ -188,6 +193,7 @@ export async function counts(request, env, session) {
   else if (scope === 'me') sql = `SELECT p.event, p.side, COUNT(*) AS n FROM access a JOIN photos p ON p.id = a.photo_id
             WHERE a.user_id = ?1 AND a.group_id IN (SELECT id FROM face_groups WHERE user_id = ?1 AND kind = 'self')
               AND p.hidden = 0 AND p.status = 'ready' GROUP BY p.event, p.side`;
+  else if (scope === 'shared') sql = `SELECT event, side, COUNT(*) AS n FROM photos p WHERE ${SHARED_SQL} AND p.hidden = 0 AND p.status = 'ready' GROUP BY event, side`;
   else if (scope === 'highlights') sql = "SELECT event, side, COUNT(*) AS n FROM photos p WHERE p.highlight = 1 AND p.hidden = 0 AND p.status = 'ready' AND ?1 IS NOT NULL GROUP BY event, side";
   else sql = `SELECT event, side, COUNT(*) AS n FROM photos p WHERE ${visibleSql(session)} AND p.hidden = 0 AND p.status = 'ready' GROUP BY event, side`;
   const { results } = await env.DB.prepare(sql).bind(session.user.id).all();
@@ -215,6 +221,7 @@ export async function deletePhoto(env, photoId) {
     env.DB.prepare('DELETE FROM access WHERE photo_id = ?').bind(photoId),
     env.DB.prepare('DELETE FROM faces WHERE photo_id = ?').bind(photoId),
     env.DB.prepare('DELETE FROM photos WHERE id = ?').bind(photoId),
+    forgetPhotoStmt(env, photoId),
   ]);
   const keys = ['orig', 'full', 'view', 'thumb'].map((k) => `${k}/${photoId}.jpg`).concat(results.map((f) => `crop/${f.id}.jpg`));
   for (let i = 0; i < keys.length; i += 900) await env.PHOTOS.delete(keys.slice(i, i + 900));

@@ -8,6 +8,7 @@ import { upload, upgrade, list, counts, remove, listCandidates, answerCandidate,
 import { handleAdmin, handleMod, deleteUser, CATEGORIES } from './lib/admin.js';
 import { processPhoto, scanGroup, hashExisting, lqipExisting } from './lib/faces.js';
 import { groupExisting, kickGrouping } from './lib/people.js';
+import { hasShares } from './lib/shares.js';
 
 /** Face service container. Internet access is off: it can only be reached through this Worker. */
 export class FaceService extends Container {
@@ -45,13 +46,14 @@ async function api(request, env, url, ctx) {
   if (path === '/api/me' && method === 'GET') {
     const settings = await getSettings(env);
     const renewed = await renewSession(env, session);
-    const [family, pending] = await Promise.all([
+    const [family, pending, shared] = await Promise.all([
       listFamily(env, u.id),
       env.DB.prepare("SELECT COUNT(*) AS n FROM candidates WHERE user_id = ? AND status = 'pending'").bind(u.id).first(),
+      hasShares(env, u.id),
     ]);
     return json({
       user: { name: u.name, side: u.side, enrolled: u.enrolled, phoneLast4: u.phoneLast4, role: u.role },
-      access: session.access, canModerate: session.canModerate, categories: CATEGORIES,
+      access: session.access, shared, canModerate: session.canModerate, categories: CATEGORIES,
       isAdmin: session.isAdmin, adminNeedsCode: session.adminNeedsCode,
       family, familyMax: Number(settings.family_max), pendingConfirmations: pending.n,
       uploadsOpen: settings.uploads_open === '1',

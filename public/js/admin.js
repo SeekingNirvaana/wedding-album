@@ -45,7 +45,7 @@ function unlock() {
   } }, h('h2', {}, 'Admin'), h('p', { class: 'muted' }, 'Enter the admin passcode. It stays unlocked on this phone for 12 hours.'), code, err, h('button', { class: 'btn primary wide' }, 'Unlock')));
 }
 
-const TABS = ['Overview', 'People', 'Faces', 'Suggested', 'Photos', 'Family', 'Flags', 'Upload', 'Share', 'Log'];
+const TABS = ['Overview', 'People', 'Sharing', 'Faces', 'Suggested', 'Photos', 'Family', 'Flags', 'Upload', 'Share', 'Log'];
 let MOD = '/api/admin'; // helpers use /api/mod for the few things they may do
 let body;
 function shell() {
@@ -60,7 +60,7 @@ function shell() {
 
 function show(tab) {
   document.querySelectorAll('.admin-tabs .chip').forEach((c, i) => c.classList.toggle('on', TABS[i] === tab));
-  ({ Overview, People, Faces, Suggested, Photos, Family, Flags, Upload, Share, Log })[tab]();
+  ({ Overview, People, Sharing, Faces, Suggested, Photos, Family, Flags, Upload, Share, Log })[tab]();
 }
 
 async function Overview() {
@@ -267,6 +267,7 @@ async function Photos() {
       n ? h('button', { class: 'link-btn', onclick: () => { clearSel(); syncBar(); } }, 'Clear') : null,
       h('div', { class: 'bulk-btns' },
         h('button', { class: 'btn small', disabled: !n, onclick: bulkMove }, 'Move…'),
+        h('button', { class: 'btn small', disabled: !n, onclick: () => shareSheet({ what: { kind: 'photo', targets: [...selected.keys()], label: `${n} photo${n === 1 ? '' : 's'}` }, done: () => { clearSel(); syncBar(); } }) }, 'Share…'),
         h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('highlight', 'Added to Highlights') }, '★ Highlight'),
         h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('unhighlight', 'Removed from Highlights') }, 'Un-highlight'),
         h('button', { class: 'btn small', disabled: !n, onclick: () => bulkDo('hide', 'Hidden') }, 'Hide'),
@@ -453,6 +454,8 @@ async function Faces() {
       h('div', { class: 'inline' }, link, h('button', { class: 'btn small', onclick: saveLink }, 'Link')),
       p.userId ? h('button', { class: 'btn wide', onclick: () => confirm(`Show these photos in ${p.userName}'s own album? Their clearest faces here are added to ${p.userName}'s face setup, so new photos of them are found too.`)
         && act(() => api(`/api/admin/people-faces/${p.id}/share`, { method: 'POST' }), `Added to ${p.userName}'s album`) }, `Show these photos to ${p.userName}`) : null,
+      p.known ? h('button', { class: 'btn wide', onclick: () => { close(); shareSheet({ what: { kind: 'person', targets: [p.id], label: `photos with ${p.display}` }, title: `Share photos with ${p.display}` }); } },
+        `Share photos with ${p.display} to other guests…`) : null,
       twins.length ? h('button', { class: 'btn wide', onclick: () => act(async () => {
         for (const t of twins) await api(`/api/admin/people-faces/${t.id}/merge`, { method: 'POST', body: { into: p.id } });
       }, `Joined ${twins.length + 1} groups`) }, `Join the ${twins.length} other group${twins.length === 1 ? '' : 's'} named ${p.display}`) : null,
@@ -731,11 +734,18 @@ async function People() {
     const form = personForm(u, subs);
     const act = async (fn, msg) => { try { await fn(); toast(msg || 'Saved'); close(); load(); } catch (e) { toast(e.message); } };
     const post = (action) => api(`/api/admin/users/${u.id}`, { method: 'POST', body: { action } });
+    const sharesBox = h('div', { class: 'share-grants' }, h('p', { class: 'muted small' }, 'Loading…'));
+    if (u.role !== 'admin') guestShares(u, sharesBox);
     const close = openPanel(h('h2', {}, u.name),
       h('p', { class: 'muted small' }, `••••${u.phone_last4} · ${u.uploads} uploads · ${u.matched} photos found · ${u.family} family faces${u.status === 'banned' ? ' · BANNED' : ''}`),
       h('p', { class: 'muted small' }, `Signed in ${u.login_count || 0} time${u.login_count === 1 ? '' : 's'} in total, ${u.logins_today || 0} today${u.last_login_at ? ` · last ${fmtDate(u.last_login_at)}` : ''}`),
       form.el,
       h('button', { class: 'btn primary wide', onclick: () => act(() => api(`/api/admin/users/${u.id}`, { method: 'PATCH', body: form.value() })) }, 'Save'),
+      u.role === 'admin' ? null : h('h3', { class: 'sheet-h' }, 'Extra photos shared with them'),
+      u.role === 'admin' ? null : sharesBox,
+      h('div', { class: 'admin-actions' },
+        u.role === 'admin' ? null : h('button', { class: 'btn', onclick: () => { close(); shareSheet({ to: [u], title: `Give ${u.name} more photos` }); } }, `Give ${u.name} more photos…`),
+        h('button', { class: 'btn', onclick: () => { close(); shareSheet({ what: { kind: 'user', targets: [u.id], label: `${u.name}'s photos` }, title: `Share ${u.name}'s photos` }); } }, `Share ${u.name}'s photos with…`)),
       h('div', { class: 'admin-actions' },
         h('button', { class: 'btn', onclick: () => { close(); faceFromPhoto(u); } }, u.enrolled ? 'Add a family face from a photo' : 'Set their face from a photo'),
         u.role === 'admin' ? null : h('button', { class: 'btn', onclick: () => confirm(`Reset ${u.name}'s face?`) && act(() => post('reset_face'), 'Face reset') }, 'Reset face'),
@@ -842,4 +852,162 @@ async function faceFromPhoto(u) {
         toast('Face added. Their photos will appear within a few minutes.'); close(); show('People');
       } catch (e) { err.textContent = e.message; }
     } }, 'Save face'));
+}
+
+// ---------------- Sharing: extra photos for guests you choose ----------------
+// Kinds: user (everything someone is in or uploaded), person (a face group), event (one event, or one side of it), photo (picked photos)
+const KIND_ICON = { user: '👤', person: '🙂', event: '📅', photo: '🖼️' };
+const grantText = (g) => (g.kind === 'user' ? `Photos of ${g.label}` : g.kind === 'person' ? `Photos with ${g.label}` : g.kind === 'event' ? `All of ${g.label}` : g.label);
+const eventOptions = () => config.events.flatMap((e) => [
+  [e.id, e.name + (e.sides.length > 1 ? ' (both sides)' : '')],
+  ...(e.sides.length > 1 ? e.sides.map((s) => [`${e.id}:${s}`, `${e.name}, ${config.sides[s].label}`]) : []),
+]);
+
+/** Pick one or more guests from the People list. Returns { el, chosen() }. */
+function guestPicker(preset = [], exclude = new Set()) {
+  const chosen = new Map(preset.map((u) => [u.id, u]));
+  const q = h('input', { class: 'field', placeholder: 'Search name, relation or last 4 digits' });
+  const chips = h('div', { class: 'share-chosen' });
+  const list = h('div', { class: 'share-list' }, h('p', { class: 'muted small' }, 'Loading your People list…'));
+  const groupsRow = h('div', { class: 'side-toggle wrap' });
+  let users = [];
+  const label = (u) => `${u.name}${u.relation ? ' · ' + u.relation : ''} ••${u.phone_last4}`;
+  function renderChips() {
+    fill(chips, chosen.size ? [...chosen.values()].map((u) => h('button', { class: 'seg on', title: 'Remove', onclick: () => { chosen.delete(u.id); renderChips(); renderList(); } }, `${u.name} ✕`))
+      : h('p', { class: 'muted small' }, 'Nobody chosen yet.'));
+  }
+  function renderList() {
+    const term = q.value.trim().toLowerCase();
+    const rows = users.filter((u) => !exclude.has(u.id) && u.role !== 'admin')
+      .filter((u) => !term || `${u.name} ${u.relation || ''} ${u.subcategory || ''} ${u.phone_last4}`.toLowerCase().includes(term));
+    const shown = rows.slice(0, 60);
+    fill(list, shown.length ? [
+      ...shown.map((u) => h('label', { class: 'share-row' },
+        h('input', { type: 'checkbox', checked: chosen.has(u.id), onchange: (e) => { if (e.target.checked) chosen.set(u.id, u); else chosen.delete(u.id); renderChips(); } }),
+        h('span', {}, h('b', {}, u.name), h('small', { class: 'muted' }, ` ${[u.relation, u.subcategory || u.category, '••' + u.phone_last4].filter(Boolean).join(' · ')}`)))),
+      rows.length > shown.length ? h('p', { class: 'muted small' }, `${rows.length - shown.length} more. Type to narrow down.`) : null,
+    ] : h('p', { class: 'muted small' }, term ? 'Nobody matches.' : 'Your People list is empty.'));
+  }
+  peopleList().then((us) => {
+    users = us;
+    // one tap to choose a whole group, e.g. everyone in "Family · Maternal side"
+    const groups = new Map();
+    for (const u of us) {
+      if (u.role === 'admin' || exclude.has(u.id) || !u.category) continue;
+      const k = u.subcategory ? `${u.category} · ${u.subcategory}` : u.category;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(u);
+    }
+    fill(groupsRow, [...groups].slice(0, 12).map(([k, members]) => h('button', { class: 'seg', onclick: () => { for (const u of members) chosen.set(u.id, u); renderChips(); renderList(); } }, `+ ${k} (${members.length})`)));
+    renderList();
+  }).catch((e) => fill(list, h('p', { class: 'err' }, e.message)));
+  q.addEventListener('input', () => { clearTimeout(q.t); q.t = setTimeout(renderList, 150); });
+  renderChips();
+  return { el: h('div', { class: 'share-picker' }, chips, q, groupsRow, list), chosen: () => [...chosen.values()] };
+}
+
+/**
+ * Share sheet. what = { kind, targets, label } to share something already chosen (a face, picked photos, someone's photos);
+ * leave it out to pick what to share here. to = guests to start with.
+ */
+function shareSheet({ what = null, to = [], title, done } = {}) {
+  const err = h('p', { class: 'err' });
+  let pick = null; // () => { kind, targets } when choosing here
+  let whatBox = null;
+  if (!what) {
+    const kindSel = selectEl([['user', 'Photos of someone (everything they are in or uploaded)'], ['person', 'Photos with a face from the Faces tab'], ['event', 'A whole event']], 'user');
+    const slot = h('div');
+    const exclude = new Set(to.map((u) => u.id));
+    const renderWhat = () => {
+      if (kindSel.value === 'event') {
+        const ev = selectEl(eventOptions(), '');
+        fill(slot, ev);
+        pick = () => ({ kind: 'event', targets: [ev.value] });
+      } else if (kindSel.value === 'person') {
+        const sel = selectEl([['', 'Loading faces…']], '');
+        fill(slot, sel, h('p', { class: 'muted small' }, 'Named or linked faces only. Name a face in the Faces tab first if it is missing. New photos of them are included automatically.'));
+        knownPeople().then((ppl) => fill(sel, h('option', { value: '' }, 'Choose a face…'),
+          ppl.filter((x) => x.known && !x.hidden).sort((a, b) => b.photos - a.photos).map((x) => h('option', { value: x.id }, `${x.display} (${x.photos})`)))).catch(() => {});
+        pick = () => ({ kind: 'person', targets: sel.value ? [sel.value] : [] });
+      } else {
+        const inp = h('input', { class: 'field', placeholder: 'Type to pick from your People list', list: 'share-users' });
+        const dl = h('datalist', { id: 'share-users' });
+        let us = [];
+        peopleList().then((x) => { us = x.filter((u) => !exclude.has(u.id)); fill(dl, us.map((u) => h('option', { value: `${u.name} ••${u.phone_last4}` }))); }).catch(() => {});
+        fill(slot, inp, dl, h('p', { class: 'muted small' }, 'Everything their own album shows: photos they are in (found by their face), their family faces, and their uploads. New ones are included automatically.'));
+        pick = () => {
+          const v = inp.value.trim();
+          const u = us.find((x) => `${x.name} ••${x.phone_last4}` === v) || us.filter((x) => x.name.toLowerCase() === v.toLowerCase()).at(0);
+          return { kind: 'user', targets: u ? [u.id] : [] };
+        };
+      }
+    };
+    kindSel.onchange = renderWhat; renderWhat();
+    whatBox = h('div', {}, h('h3', { class: 'sheet-h' }, 'What to share'), kindSel, slot);
+  }
+  const picker = guestPicker(to, new Set(what?.kind === 'user' ? what.targets : []));
+  const btn = h('button', { class: 'btn primary wide' }, 'Share');
+  btn.onclick = async () => {
+    err.textContent = '';
+    const w = what || pick();
+    if (!w.targets.length || w.targets.some((x) => !x)) { err.textContent = 'Choose what to share'; return; }
+    const guests = picker.chosen();
+    if (!guests.length) { err.textContent = 'Choose at least one person'; return; }
+    btn.disabled = true; btn.textContent = 'Sharing…';
+    try {
+      let grantId;
+      for (let i = 0; i < w.targets.length; i += 500) {
+        const r = await api('/api/admin/shares', { method: 'POST', body: { kind: w.kind, targets: w.targets.slice(i, i + 500), to: guests.map((u) => u.id), grantId } });
+        grantId = r.grantId;
+      }
+      toast(`Shared with ${guests.length === 1 ? guests[0].name : guests.length + ' people'}`);
+      close(); done?.();
+    } catch (e) { err.textContent = e.message; btn.disabled = false; btn.textContent = 'Share'; }
+  };
+  const close = openPanel(
+    h('h2', {}, title || (what ? `Share ${what.label}` : 'Share more photos')),
+    h('p', { class: 'muted small' }, 'Only the people you choose get these photos, under Highlights → Shared with you. Nobody else’s album changes, and hidden photos stay hidden. You can take it back any time in Admin → Sharing.'),
+    whatBox,
+    h('h3', { class: 'sheet-h' }, 'Share with'),
+    picker.el, err, btn);
+}
+
+/** One guest's extra photos, with a ✕ to take each back. Used in People. */
+async function guestShares(u, box) {
+  let r;
+  try { r = await api(`/api/admin/shares/user/${u.id}`); } catch (e) { fill(box, h('p', { class: 'err' }, e.message)); return; }
+  fill(box, r.grants.length ? [
+    h('p', { class: 'muted small' }, `${r.photos} photo${r.photos === 1 ? '' : 's'} shared with ${u.name} on top of their own album.`),
+    ...r.grants.map((g) => h('div', { class: 'share-grant' }, h('span', {}, `${KIND_ICON[g.kind]} ${grantText(g)}`),
+      h('button', { class: 'link-btn danger', onclick: async () => {
+        if (!confirm(`Stop sharing "${grantText(g)}" with ${u.name}?`)) return;
+        try { await api(`/api/admin/shares/${g.grantId}?user=${u.id}`, { method: 'DELETE' }); toast('Taken back'); guestShares(u, box); } catch (e) { toast(e.message); }
+      } }, 'Take back'))),
+  ] : h('p', { class: 'muted small' }, 'Nothing extra shared yet.'));
+}
+
+async function Sharing() {
+  const list = h('div', { class: 'rows' }, h('p', { class: 'muted pad' }, 'Loading…'));
+  async function load() {
+    let r;
+    try { r = await api('/api/admin/shares'); } catch (e) { fill(list, h('p', { class: 'err pad' }, e.message)); return; }
+    const byUser = new Map();
+    for (const g of r.grants) { if (!byUser.has(g.userId)) byUser.set(g.userId, { name: g.name, phoneLast4: g.phoneLast4, id: g.userId, grants: [] }); byUser.get(g.userId).grants.push(g); }
+    fill(list, byUser.size ? [...byUser.values()].map((u) => h('div', { class: 'share-user' },
+      h('div', { class: 'share-user-head' }, h('b', {}, u.name), h('small', { class: 'muted' }, ` ••${u.phoneLast4}`),
+        h('button', { class: 'link-btn', onclick: () => shareSheet({ to: [{ id: u.id, name: u.name, phone_last4: u.phoneLast4 }], title: `Give ${u.name} more photos`, done: load }) }, '+ More')),
+      u.grants.map((g) => h('div', { class: 'share-grant' }, h('span', {}, `${KIND_ICON[g.kind]} ${grantText(g)}`, h('small', { class: 'muted' }, ` · ${fmtDate(g.at)}`)),
+        h('button', { class: 'link-btn danger', onclick: async () => {
+          if (!confirm(`Stop sharing "${grantText(g)}" with ${u.name}?`)) return;
+          try { await api(`/api/admin/shares/${g.grantId}?user=${u.id}`, { method: 'DELETE' }); toast('Taken back'); load(); } catch (e) { toast(e.message); }
+        } }, 'Take back')))))
+      : h('p', { class: 'muted pad' }, 'Nothing shared yet. Everyone sees their own photos, Highlights, and what their access level allows.'));
+  }
+  fill(body,
+    h('div', { class: 'card' },
+      h('h3', {}, 'Share more photos with people you choose'),
+      h('p', { class: 'muted small' }, 'Give chosen guests someone else’s photos (for example, let Neha see everything Rekha is in), all photos with a face, a whole event, or photos you pick in the Photos tab with Select → Share. They find them under Highlights → Shared with you.'),
+      h('button', { class: 'btn primary wide', onclick: () => shareSheet({ done: load }) }, '+ Share photos')),
+    list);
+  load();
 }
