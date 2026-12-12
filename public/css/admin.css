@@ -117,3 +117,6 @@ textarea.field{padding:12px 16px;min-height:140px;font-size:.95rem}
 .share-user-head{display:flex;align-items:center;gap:6px}.share-user-head .link-btn{margin-left:auto}
 .share-grant{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:6px 0;font-size:.92rem}
 .share-grant .link-btn.danger{display:inline;margin:0;flex:none}.share-user-head .link-btn{padding:6px 4px}
+.face-sel-bar{position:sticky;top:-1px;z-index:3;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:8px 0;background:var(--ivory)}
+.face-sel-bar .btn{min-height:36px;padding:0 12px;font-size:.82rem}
+button.face-pick{padding:0;background:none}

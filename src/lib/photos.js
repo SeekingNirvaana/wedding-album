@@ -155,7 +155,19 @@ export async function list(request, env, session) {
     if (uploader && ID_RE.test(uploader)) { where.push(`p.uploader_id = ?${args.length + 1}`); args.push(uploader); }
     // Faces: a person's face group, photos without faces, or with any known / unknown person
     const person = url.searchParams.get('person');
-    if (person && ID_RE.test(person)) { where.push(`EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = ?${args.length + 1})`); args.push(person); }
+    if (person && ID_RE.test(person)) {
+      // A person with a face set up: every photo their face setup found, plus all their face groups
+      const id = await env.DB.prepare(`SELECT COALESCE((SELECT g.id FROM face_groups g WHERE g.user_id = fp.user_id AND g.kind = 'self' AND g.status = 'active' LIMIT 1), fp.auto_group) AS gid
+                                         FROM face_people fp WHERE fp.id = ?`).bind(person).first();
+      const owner = id?.gid ? (await env.DB.prepare("SELECT user_id FROM face_groups WHERE id = ? AND kind = 'self'").bind(id.gid).first())?.user_id : null;
+      if (id?.gid) {
+        const n = args.length;
+        where.push(`(EXISTS (SELECT 1 FROM access a WHERE a.photo_id = p.id AND a.group_id = ?${n + 2} AND a.reason != 'upload')
+                     OR EXISTS (SELECT 1 FROM faces f JOIN face_people fp ON fp.id = f.person_id WHERE f.photo_id = p.id
+                                AND (fp.id = ?${n + 1} OR (fp.merged_into IS NULL AND (fp.auto_group = ?${n + 2} OR fp.user_id = ?${n + 3})))))`);
+        args.push(person, id.gid, owner || '');
+      } else { where.push(`EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id AND f.person_id = ?${args.length + 1})`); args.push(person); }
+    }
     const faces = url.searchParams.get('faces');
     if (faces === 'none') where.push('p.face_count = 0');
     if (faces === 'known' || faces === 'unknown') {
