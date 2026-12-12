@@ -14,8 +14,14 @@ export const SHARED_SQL = `EXISTS (SELECT 1 FROM shares s WHERE s.user_id = ?1 A
     (s.kind = 'photo' AND s.target = p.id)
  OR (s.kind = 'event' AND (s.target = p.event OR s.target = p.event || ':' || p.side))
  OR (s.kind = 'user' AND (p.uploader_id = s.target OR EXISTS (SELECT 1 FROM access sa WHERE sa.user_id = s.target AND sa.photo_id = p.id)))
- OR (s.kind = 'person' AND EXISTS (SELECT 1 FROM faces sf WHERE sf.photo_id = p.id
-       AND sf.person_id IN (s.target, (SELECT sp.merged_into FROM face_people sp WHERE sp.id = s.target))))))`;
+ OR (s.kind = 'person' AND EXISTS (SELECT 1 FROM face_people sp
+       WHERE sp.id = COALESCE((SELECT sm.merged_into FROM face_people sm WHERE sm.id = s.target), s.target) AND (
+         -- the face group itself, and other groups of the same person (same People entry or same face setup)
+         EXISTS (SELECT 1 FROM faces sf JOIN face_people fq ON fq.id = sf.person_id WHERE sf.photo_id = p.id
+                   AND (fq.id = sp.id OR (fq.merged_into IS NULL AND (fq.auto_group = sp.auto_group OR fq.user_id = sp.user_id))))
+         -- every photo their face setup found, also where the face was too small to group (as Admin → Photos shows)
+      OR EXISTS (SELECT 1 FROM access sa WHERE sa.photo_id = p.id AND sa.reason != 'upload' AND (sa.group_id = sp.auto_group
+                   OR sa.group_id IN (SELECT g.id FROM face_groups g WHERE g.user_id = sp.user_id AND g.kind = 'self' AND g.status = 'active'))))))))`;
 
 export async function sharedWith(env, userId, photoId) {
   return !!(await env.DB.prepare(`SELECT 1 FROM photos p WHERE p.id = ?2 AND ${SHARED_SQL}`).bind(userId, photoId).first());

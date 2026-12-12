@@ -81,11 +81,18 @@ check(grants(neha)['grants'][0]['label'] == 'Mama ji', 'listed by name')
 if len(unknown) > 1:
     y = unknown[1]
     n_y = Adm.get(f"/api/photos?scope=admin&person={y['id']}&count=1").json()['total']
-    check(Adm.post(f"/api/admin/people-faces/{x['id']}/merge", json={'into': y['id']}).status_code == 200, 'merge Mama ji into another group')
+    check(Adm.post(f"/api/admin/people-faces/{x['id']}/merge", json={'into': y['id'], 'force': True}).status_code == 200, 'merge Mama ji into another group')
     n_merged = Adm.get(f"/api/photos?scope=admin&person={y['id']}&count=1").json()['total']
     check(len(seen(N, 'shared')) == n_merged, 'share follows the merged group')
 for g in grants(neha)['grants']: Adm.delete(f"/api/admin/shares/{g['grantId']}")
 check(share('person', ['00000000-0000-0000-0000-000000000000'], [neha]).status_code == 404, 'unknown face group refused')
+# A recognised person's face card: the share matches what Admin → Photos shows for them (every photo their face setup found)
+ppl = Adm.get('/api/admin/people-faces').json()['people']
+rk = next(p for p in ppl if p.get('recognised') and not p['hidden'])
+n_rk = Adm.get(f"/api/photos?scope=admin&person={rk['id']}&count=1").json()['total']
+r = share('person', [rk['id']], [neha])
+check(r.status_code == 200 and len(seen(N, 'shared')) == n_rk, f'sharing Rekha’s face card gives the same {n_rk} photos admin sees for her')
+Adm.delete(f"/api/admin/shares/{r.json()['grantId']}")
 
 # 4. Picked photos, sent in two parts under one share
 picked = [p['id'] for p in photos[:3]]
