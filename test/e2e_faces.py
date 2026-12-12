@@ -67,13 +67,29 @@ check(r.json()['person'] == mama['id'], 'typing an existing name puts the face b
 other = next((p for p in unknown if p['id'] != x['id']), None)
 if other:
     r = Adm.patch(f"/api/admin/people-faces/{other['id']}", json={'name': 'Mama Ji'})
-    check(r.json().get('mergedInto') == mama['id'], 'same name joins the two groups')
+    check(r.status_code == 409 and r.json().get('needsConfirm'), 'joining two different-looking people asks first')
+    r = Adm.patch(f"/api/admin/people-faces/{other['id']}", json={'name': 'Mama Ji', 'force': True})
+    check(r.json().get('mergedInto') == mama['id'], 'same name joins the two groups once confirmed')
     people = Adm.get('/api/admin/people-faces').json()['people']
     check(not any(p['id'] == other['id'] for p in people), 'merged group is gone')
     check(next(p for p in people if p['id'] == mama['id'])['faces'] == x['faces'] + other['faces'], 'faces moved over')
     # and split back
     r = Adm.post(f"/api/admin/people-faces/{mama['id']}/merge", json={'into': mama['id']})
     check(r.status_code == 200, 'merging into itself is harmless')
+
+# Split a mixed group: look-alikes of one face, then move them all at once
+fs = Adm.get(f"/api/admin/people-faces/{mama['id']}").json()['faces']
+other_ids = None
+r = Adm.post(f"/api/admin/people-faces/{mama['id']}/similar", json={'faceIds': [fs[-1]['id']]})
+check(r.status_code == 200 and r.json()['faces'][0]['id'] == fs[-1]['id'], 'look-alikes ranked with the chosen face first')
+alike = [f['id'] for f in r.json()['faces'] if f['score'] >= 0.45]
+r = Adm.post('/api/admin/people-faces/faces/move', json={'faceIds': alike, 'name': 'Split Person'})
+check(r.status_code == 200 and r.json()['moved'] == len(alike), 'many faces moved to a new name at once')
+split = r.json()['person']
+left = Adm.get(f"/api/admin/people-faces/{mama['id']}").json()['faces']
+check(len(left) == len(fs) - len(alike) and not set(alike) & {f['id'] for f in left}, 'moved faces left the mixed group')
+r = Adm.post('/api/admin/people-faces/faces/move', json={'faceIds': alike, 'to': mama['id']})
+check(r.status_code == 200, 'and can be moved back')
 
 # Ignore a group
 people = Adm.get('/api/admin/people-faces').json()['people']
@@ -105,6 +121,27 @@ if r.status_code == 200:
     check(len(seen) >= 1, f'linked person now finds their photos ({len(seen)})')
 else:
     check(r.status_code in (400, 409), 'share refused with a reason (faces not clear enough or already matched)')
+
+# Fix a face setup that was taught a wrong face
+if r.status_code == 200:
+    pass
+c = Adm.post(f"/api/admin/people-faces/{mama['id']}/clean-setup")
+print('   clean:', c.status_code, c.json())
+check(c.status_code in (200, 400), 'face setup clean-up runs or explains why not')
+
+up = next(p for p in Adm.get('/api/admin/people-faces').json()['people'] if p['display'] == 'Uploader')
+c = Adm.post(f"/api/admin/people-faces/{up['id']}/clean-setup")
+check(c.status_code == 200 and c.json()['removedPhotos'] == 0 and c.json()['removedFaces'] == 0, 'clean-up keeps a correct face setup untouched')
+stranger = next((p for p in Adm.get('/api/admin/people-faces').json()['people'] if not p['known'] and not p['hidden']), None)
+if stranger:
+    uid = next(u for u in Adm.get('/api/admin/users').json()['users'] if u['name'] == 'Uploader')['id']
+    Adm.patch(f"/api/admin/people-faces/{stranger['id']}", json={'userId': uid, 'force': True})
+    r = Adm.post(f"/api/admin/people-faces/{up['id']}/share")
+    check(r.status_code in (200, 409), 'share on the joined group')
+    after = Adm.get(f"/api/admin/people-faces").json()['people']
+    r = Adm.post(f"/api/admin/people-faces/{up['id']}/clean-setup")
+    check(r.status_code == 200, 'clean-up after a wrong join runs')
+    print('   clean after wrong join:', r.json())
 
 # Bulk move
 ids = [p['id'] for p in Adm.get('/api/photos?scope=admin&event=mehendi').json()['photos']]

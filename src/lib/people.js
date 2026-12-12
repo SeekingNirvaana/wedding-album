@@ -3,7 +3,7 @@
 // Names are admin-only labels. Nothing here changes who can see which photo, except shareWithPerson(),
 // which an admin runs on purpose and which uses the same face setup as "Set their face from a photo".
 import { HttpError, json, readJson, now, ID_RE, cleanName, b64ToBytes, bytesToB64 } from './util.js';
-import { getSettings, audit } from './store.js';
+import { getSettings, audit, bumpTemplatesVersion } from './store.js';
 import { activeGroups, decodeEmb, groupScore, addTemplates } from './faces.js';
 
 export const JOIN = 0.5;      // a face joins a group when it is at least this similar to the group's average face
@@ -236,10 +236,18 @@ async function findSameName(env, name, exceptId) {
   return env.DB.prepare('SELECT id FROM face_people WHERE merged_into IS NULL AND name = ? COLLATE NOCASE AND id != ? ORDER BY created_at LIMIT 1').bind(name, exceptId).first();
 }
 
-async function merge(env, fromId, intoId) {
+/** Joining two groups whose average faces clearly differ is almost always a mistake (e.g. bride and groom). */
+const DIFFERENT = 0.3;
+async function merge(env, fromId, intoId, force = false) {
   if (fromId === intoId) return;
-  const into = await env.DB.prepare('SELECT id FROM face_people WHERE id = ? AND merged_into IS NULL').bind(intoId).first();
+  const into = await env.DB.prepare('SELECT id, q, s FROM face_people WHERE id = ? AND merged_into IS NULL').bind(intoId).first();
   if (!into) throw new HttpError(404, 'Person not found');
+  if (!force) {
+    const from = await env.DB.prepare('SELECT q, s FROM face_people WHERE id = ?').bind(fromId).first();
+    if (from?.s && into.s && dot(unit(from.q, from.s), unit(into.q, into.s)) < DIFFERENT) {
+      throw new HttpError(409, 'These faces look like two different people. Join them anyway?', { needsConfirm: true });
+    }
+  }
   const t = now();
   await env.DB.batch([
     env.DB.prepare('UPDATE faces SET person_id = ? WHERE person_id = ?').bind(intoId, fromId),
@@ -264,9 +272,18 @@ async function shareWithPerson(env, admin, personId) {
   if (!p.s) throw new HttpError(400, 'Face data has been deleted');
   const centre = unit(p.q, p.s);
   const { results } = await env.DB.prepare('SELECT q, s FROM faces WHERE person_id = ? AND s > 0 AND quality >= 0.5 ORDER BY quality DESC LIMIT 20').bind(personId).all();
-  const picks = results.filter((f) => dot(unit(f.q, f.s), centre) >= 0.55).slice(0, 4);
+  let picks = results.filter((f) => dot(unit(f.q, f.s), centre) >= 0.55).slice(0, 4);
   if (!picks.length) throw new HttpError(400, 'None of these faces is clear enough. Use "Set their face from a photo" in People instead.');
   let group = await env.DB.prepare("SELECT id FROM face_groups WHERE user_id = ? AND kind = 'self' AND status = 'active'").bind(owner.id).first();
+  if (group) {
+    // Only add faces that look like the face they already set up (a mixed group must not teach it someone else's face)
+    const { results: own } = await env.DB.prepare("SELECT q, s FROM templates WHERE group_id = ? AND source != 'confirmed'").bind(group.id).all();
+    const ov = own.map((t) => unit(t.q, t.s));
+    if (ov.length) {
+      picks = picks.filter((f) => Math.max(...ov.map((o) => dot(o, unit(f.q, f.s)))) >= 0.4);
+      if (!picks.length) throw new HttpError(409, `These faces don't look like ${owner.name}'s own face setup. Check the group first.`);
+    }
+  }
   // One face, one person: refuse if these faces already belong to someone else
   for (const g of await activeGroups(env)) {
     if (g.userId === owner.id) continue;
@@ -282,6 +299,53 @@ async function shareWithPerson(env, admin, personId) {
   await env.JOBS.send({ type: 'scan', groupId: group.id, cursor: 0 });
   await audit(env, admin, 'face_people_share', personId, { user: owner.id, faces: picks.length });
   return { ok: true, name: owner.name, newSetup: !owner.enrolled };
+}
+
+
+async function moveTarget(env, body) {
+  if (body.to) {
+    if (!ID_RE.test(String(body.to))) throw new HttpError(400, 'Bad request');
+    const t = await env.DB.prepare('SELECT id FROM face_people WHERE id = ? AND merged_into IS NULL').bind(body.to).first();
+    if (!t) throw new HttpError(404, 'Person not found');
+    return t.id;
+  }
+  const name = cleanName(body.name || '');
+  const same = name ? await findSameName(env, name, '') : null;
+  if (same) return same.id;
+  const id = crypto.randomUUID();
+  await env.DB.prepare('INSERT INTO face_people (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').bind(id, name || null, now(), now()).run();
+  return id;
+}
+
+async function cleanSetup(env, admin, personId) {
+  const p = await env.DB.prepare('SELECT user_id, auto_group FROM face_people WHERE id = ? AND merged_into IS NULL').bind(personId).first();
+  if (!p) throw new HttpError(404, 'Person not found');
+  const g = p.user_id
+    ? await env.DB.prepare("SELECT id, user_id FROM face_groups WHERE user_id = ? AND kind = 'self' AND status = 'active'").bind(p.user_id).first()
+    : await env.DB.prepare("SELECT id, user_id FROM face_groups WHERE id = ? AND kind = 'self' AND status = 'active'").bind(p.auto_group || '').first();
+  if (!g) throw new HttpError(400, 'This person has no face setup');
+  const { results: tpl } = await env.DB.prepare('SELECT id, source, q, s FROM templates WHERE group_id = ?').bind(g.id).all();
+  const own = tpl.filter((t) => t.source !== 'confirmed').map((t) => unit(t.q, t.s));
+  if (!own.length) throw new HttpError(400, 'Their face setup only has faces added from photos; reset it in People instead.');
+  // A face added later must look like the faces from their own setup
+  const bad = tpl.filter((t) => t.source === 'confirmed' && Math.max(...own.map((o) => dot(o, unit(t.q, t.s)))) < 0.4);
+  const keep = tpl.filter((t) => !bad.includes(t)).map((t) => unit(t.q, t.s));
+  if (bad.length) await env.DB.batch(bad.map((t) => env.DB.prepare('DELETE FROM templates WHERE id = ?').bind(t.id)));
+  // Photos found for them through faces that do not look like them any more
+  const settings = await getSettings(env);
+  const possible = Number(settings.match_possible) || 0.32;
+  const { results: rows } = await env.DB.prepare(
+    `SELECT a.photo_id, a.face_id, f.q, f.s FROM access a JOIN faces f ON f.id = a.face_id
+      WHERE a.group_id = ? AND a.reason = 'match' AND f.s > 0`).bind(g.id).all();
+  const drop = rows.filter((r) => { const e = unit(r.q, r.s); return Math.max(...keep.map((k) => dot(k, e))) < possible; });
+  for (let i = 0; i < drop.length; i += 90) {
+    await env.DB.batch(drop.slice(i, i + 90).map((r) => env.DB.prepare("DELETE FROM access WHERE group_id = ? AND photo_id = ? AND reason = 'match'").bind(g.id, r.photo_id)));
+  }
+  await env.DB.prepare("DELETE FROM candidates WHERE group_id = ? AND status = 'pending'").bind(g.id).run();
+  await bumpTemplatesVersion(env);
+  autoAt = 0;
+  await audit(env, admin, 'face_setup_clean', g.user_id, { templates: bad.length, photos: drop.length });
+  return { ok: true, removedFaces: bad.length, removedPhotos: drop.length };
 }
 
 // ---------------- admin API: /api/admin/people-faces/... ----------------
@@ -318,6 +382,48 @@ export async function handleFacePeople(request, env, admin, path, url) {
     }) });
   }
 
+  // Many faces at once: { faceIds, to } / { faceIds, name } / { faceIds } (= not this person: they start a new unnamed group together)
+  if (path === '/faces/move' && method === 'POST') {
+    const body = await readJson(request, 64 * 1024);
+    const ids = [...new Set((Array.isArray(body.faceIds) ? body.faceIds : []).map(Number))].filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length || ids.length > 2000) throw new HttpError(400, 'Choose between 1 and 2000 faces');
+    const target = await moveTarget(env, body);
+    const from = new Set();
+    for (let i = 0; i < ids.length; i += 90) {
+      const chunk = ids.slice(i, i + 90);
+      const ph = chunk.map(() => '?').join(',');
+      const { results } = await env.DB.prepare(`SELECT DISTINCT person_id FROM faces WHERE id IN (${ph}) AND person_id IS NOT NULL`).bind(...chunk).all();
+      results.forEach((r) => from.add(r.person_id));
+      await env.DB.prepare(`UPDATE faces SET person_id = ? WHERE id IN (${ph})`).bind(target, ...chunk).run();
+    }
+    from.delete(target);
+    for (const id of from) await recompute(env, id);
+    await recompute(env, target);
+    await audit(env, admin, 'faces_move', target, { n: ids.length, from: [...from].slice(0, 5) });
+    return json({ ok: true, person: target, moved: ids.length });
+  }
+
+  // Faces in a group ranked by how much they look like the chosen faces, so one person can be picked out quickly
+  let mm = path.match(/^\/([0-9a-f-]{36})\/similar$/);
+  if (mm && method === 'POST') {
+    const body = await readJson(request, 64 * 1024);
+    const pick = (Array.isArray(body.faceIds) ? body.faceIds : []).map(Number).filter((n) => Number.isInteger(n) && n > 0).slice(0, 50);
+    if (!pick.length) throw new HttpError(400, 'Choose a face');
+    const { results } = await env.DB.prepare('SELECT id, q, s FROM faces WHERE person_id = ? AND s > 0 LIMIT 3000').bind(mm[1]).all();
+    const chosen = results.filter((f) => pick.includes(f.id));
+    if (!chosen.length) throw new HttpError(400, 'Those faces are not in this group');
+    const v = new Float32Array(512);
+    for (const f of chosen) { const e = unit(f.q, f.s); for (let i = 0; i < 512; i++) v[i] += e[i]; }
+    normalise(v);
+    const scored = results.map((f) => ({ id: f.id, score: Math.round(dot(unit(f.q, f.s), v) * 100) / 100 })).sort((a, b) => b.score - a.score);
+    return json({ faces: scored });
+  }
+
+  // Take wrong faces back out of a guest's face setup (e.g. after "Show these photos" on a mixed group),
+  // and remove the photos those faces found for them
+  mm = path.match(/^\/([0-9a-f-]{36})\/clean-setup$/);
+  if (mm && method === 'POST') return json(await cleanSetup(env, admin, mm[1]));
+
   // move one face: { to: personId } or { name } (an existing name joins that person, a new name starts a new person),
   // or {} for "not this person" (starts its own unnamed group)
   m = path.match(/^\/face\/(\d{1,12})$/);
@@ -325,19 +431,7 @@ export async function handleFacePeople(request, env, admin, path, url) {
     const body = await readJson(request);
     const f = await env.DB.prepare('SELECT id, person_id, s FROM faces WHERE id = ?').bind(Number(m[1])).first();
     if (!f) throw new HttpError(404, 'Face not found');
-    let target = null;
-    if (body.to) {
-      if (!ID_RE.test(String(body.to))) throw new HttpError(400, 'Bad request');
-      target = (await env.DB.prepare('SELECT id FROM face_people WHERE id = ? AND merged_into IS NULL').bind(body.to).first())?.id;
-      if (!target) throw new HttpError(404, 'Person not found');
-    } else {
-      const name = cleanName(body.name || '');
-      if (name) target = (await findSameName(env, name, ''))?.id;
-      if (!target) {
-        target = crypto.randomUUID();
-        await env.DB.prepare('INSERT INTO face_people (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').bind(target, name || null, now(), now()).run();
-      }
-    }
+    const target = await moveTarget(env, body);
     if (target === f.person_id) return json({ ok: true, person: target });
     await env.DB.prepare('UPDATE faces SET person_id = ? WHERE id = ?').bind(target, f.id).run();
     if (f.person_id) await recompute(env, f.person_id);
@@ -351,7 +445,7 @@ export async function handleFacePeople(request, env, admin, path, url) {
     const p = await env.DB.prepare('SELECT id FROM face_people WHERE id = ? AND merged_into IS NULL').bind(m[1]).first();
     if (!p) throw new HttpError(404, 'Person not found');
     const { results } = await env.DB.prepare(
-      'SELECT id, photo_id, quality FROM faces WHERE person_id = ? ORDER BY quality DESC LIMIT 120').bind(m[1]).all();
+      'SELECT id, photo_id, quality FROM faces WHERE person_id = ? ORDER BY quality DESC LIMIT 2000').bind(m[1]).all();
     return json({ faces: results.map((f) => ({ id: f.id, photo: f.photo_id, quality: f.quality })) });
   }
   if (m && method === 'PATCH') {
@@ -365,7 +459,7 @@ export async function handleFacePeople(request, env, admin, path, url) {
       if (!u) throw new HttpError(404, 'Person not found');
       const other = await env.DB.prepare('SELECT id FROM face_people WHERE user_id = ? AND merged_into IS NULL AND id != ? ORDER BY created_at LIMIT 1').bind(u.id, p.id).first();
       if (other) {
-        await merge(env, p.id, other.id);
+        await merge(env, p.id, other.id, body.force === true);
         await audit(env, admin, 'face_people_merge', p.id, { into: other.id });
         return json({ ok: true, mergedInto: other.id });
       }
@@ -378,7 +472,7 @@ export async function handleFacePeople(request, env, admin, path, url) {
       if (name) {
         const other = await findSameName(env, name, p.id);
         if (other) {
-          await merge(env, p.id, other.id);
+          await merge(env, p.id, other.id, body.force === true);
           await audit(env, admin, 'face_people_merge', p.id, { into: other.id });
           return json({ ok: true, mergedInto: other.id });
         }
@@ -393,7 +487,7 @@ export async function handleFacePeople(request, env, admin, path, url) {
   if (m && method === 'POST') {
     const body = await readJson(request);
     if (!ID_RE.test(String(body.into || ''))) throw new HttpError(400, 'Bad request');
-    await merge(env, m[1], body.into);
+    await merge(env, m[1], body.into, body.force === true);
     await audit(env, admin, 'face_people_merge', m[1], { into: body.into });
     return json({ ok: true, mergedInto: body.into });
   }

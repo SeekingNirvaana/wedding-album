@@ -106,3 +106,6 @@ textarea.field{padding:12px 16px;min-height:140px;font-size:.95rem}
 .inline .field{flex:1}
 .face-grid .full{grid-column:1/-1}
 .bulk-bar[hidden]{display:none}
+.face-sel-bar{position:sticky;top:-1px;z-index:3;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:8px 0;background:var(--ivory)}
+.face-sel-bar .btn{min-height:36px;padding:0 12px;font-size:.82rem}
+button.face-pick{padding:0;background:none}
